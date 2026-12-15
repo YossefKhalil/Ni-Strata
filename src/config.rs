@@ -333,8 +333,11 @@ pub struct ModelConfig {
     /// Q-LoRA bottleneck, the per-head query length (nope + rope) and the per-head value length after `v_b`.
     pub kv_lora_rank: usize,
     pub q_lora_rank: usize,
+    /// Per-head query length (nope + rope, 192 for Ling).
     pub mla_key_len: usize,
     pub mla_val_len: usize,
+    /// Latent cache row width (kv_lora + rope, 576 for Ling; `attention.key_length`).
+    pub mla_cache_len: usize,
     /// Grouped expert selection (`bailingmoe3`): experts are ranked within groups of `n_expert / group_count`, the
     /// best `group_used` groups (by their top-2 selection scores) stay eligible.
     pub expert_group_count: usize,
@@ -417,9 +420,11 @@ impl ModelConfig {
             let key = format!("{arch}.attention.head_count_kv");
             let arr = g.meta.get(&key).and_then(|v| v.as_arr()).with_context(|| format!("{key}: not an array"))?;
             anyhow::ensure!(arr.len() >= n_layer, "{key} has {} entries for {n_layer} layers", arr.len());
-            anyhow::ensure!(opt("attention.key_length_mla") == opt("attention.kv_lora_rank") + opt("rope.dimension_count"),
-                "bailingmoe3: key_length_mla {} is not kv_lora_rank {} + rope dimension_count {}",
-                opt("attention.key_length_mla"), opt("attention.kv_lora_rank"), opt("rope.dimension_count"));
+            anyhow::ensure!(opt("attention.key_length") == opt("attention.kv_lora_rank") + opt("rope.dimension_count")
+                && opt("attention.key_length_mla") == opt("attention.value_length_mla") + opt("rope.dimension_count"),
+                "bailingmoe3: key_length {} / key_length_mla {} are not kv_lora_rank {} / value_length_mla {} + rope dimension_count {}",
+                opt("attention.key_length"), opt("attention.key_length_mla"), opt("attention.kv_lora_rank"),
+                opt("attention.value_length_mla"), opt("rope.dimension_count"));
             arr[..n_layer].iter().map(|v| if v.as_u64().unwrap_or(0) != 0 { LayerKind::Mla } else { LayerKind::Kda }).collect()
         } else if let Some(rec) = flags("attention.recurrent_layers")? {
             rec.into_iter().map(|r| if r { LayerKind::Delta } else { LayerKind::Attn }).collect()
@@ -553,6 +558,7 @@ impl ModelConfig {
             q_lora_rank: opt("attention.q_lora_rank"),
             mla_key_len: opt("attention.key_length_mla"),
             mla_val_len: opt("attention.value_length_mla"),
+            mla_cache_len: opt("attention.key_length"),
             expert_group_count: opt("expert_group_count"),
             expert_group_used: opt("expert_group_used_count"),
             expert_weights_norm: matches!(g.meta.get(&format!("{arch}.expert_weights_norm")), Some(v) if v.as_u64() == Some(1) || matches!(v, crate::gguf::Value::Bool(true))),

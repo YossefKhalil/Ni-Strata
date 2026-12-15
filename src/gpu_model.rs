@@ -1233,7 +1233,7 @@ impl<'a> GpuModel<'a> {
             let per = |kv0: usize| lay.iter().map(|&k| match k {
                 LayerKind::Delta => 4 * ((c.ssm_conv - 1) * channels + nv * c.ssm_dv() * dk),
                 LayerKind::Kda => 4 * ((c.ssm_conv - 1) * 3 * c.ssm_d_inner + c.n_head * dk * dk),
-                LayerKind::Mla => 2 * kv0 * c.mla_key_len,
+                LayerKind::Mla => 2 * kv0 * c.mla_cache_len,
                 LayerKind::Attn => 2 * (gpu.kv_words(kv0 * kv, c.head_dim) + gpu.kv_words_v(kv0 * kv, c.head_dim)),
             }).sum::<usize>();
             let w = part_weight_bytes(m, range.clone(), last);
@@ -1310,7 +1310,7 @@ impl<'a> GpuModel<'a> {
                 kva_norm: lt(il, "attn_kv_a_norm.weight")?, kb: lt(il, "attn_k_b.weight")?,
                 vb: lt(il, "attn_v_b.weight")?, gate: lt(il, "attn_gate.weight")?,
                 o: lt(il, "attn_output.weight")?,
-                kc: (0..ns).map(|_| gpu.zeros::<u16>(ctx * c.mla_key_len)).collect::<anyhow::Result<_>>()?,
+                kc: (0..ns).map(|_| gpu.zeros::<u16>(ctx * c.mla_cache_len)).collect::<anyhow::Result<_>>()?,
             },
             LayerKind::Attn => {
                 let qsa_layer = qsa_on && il < c.n_layer && m.w.layer(il, "indexer.k_proj.weight").is_ok();
@@ -1637,8 +1637,8 @@ impl<'a> GpuModel<'a> {
         if c.arch == "bailingmoe3" {
             // Ling scratch: Q-LoRA row, latent KV row, expanded/absorbed queries, the latent attention output,
             // the KDA decay-gate input, and the per-row MLA key counts (`mla_attn`'s `cnt`, TMAX i32).
-            sizes.extend([("qr", c.q_lora_rank), ("kva", c.mla_key_len), ("qb", c.n_head * c.mla_key_len),
-                          ("qc", c.n_head * c.mla_key_len), ("att512", c.n_head * c.kv_lora_rank),
+            sizes.extend([("qr", c.q_lora_rank), ("kva", c.mla_cache_len), ("qb", c.n_head * c.mla_key_len),
+                          ("qc", c.n_head * c.mla_cache_len), ("att512", c.n_head * c.kv_lora_rank),
                           ("fa", c.ssm_d_inner), ("cnt", 1)]);
         }
         if c.hc_n > 0 {
@@ -1688,7 +1688,7 @@ impl<'a> GpuModel<'a> {
         if c.arch == "bailingmoe3" {
             // Grow `mla_attn`'s split-partial buffer now, outside any graph capture: it is grow-only, and the
             // largest need is `verify_rows` queries over the full context.
-            let (nh, hd, vd) = (c.n_head, c.mla_key_len, c.kv_lora_rank);
+            let (nh, hd, vd) = (c.n_head, c.mla_cache_len, c.kv_lora_rank);
             let nt = gpu.verify_rows();
             let q = gpu.zeros::<f32>(nt * nh * hd)?;
             let kc = gpu.zeros::<u16>(hd)?;
@@ -5354,14 +5354,14 @@ impl<'a> GpuModel<'a> {
                 Mixer::Mla { qa, qa_norm, qb, kva, kva_norm, kb, vb, gate, o, kc } => {
                     ensure!(self.rows.is_empty() && self.rope_offset == 0 && !self.mrope && kw == 0,
                         "Ling MLA decode supports single-slot rows only (no --parallel slots, M-RoPE or windowed KV)");
-                    let (kl, vl, vlat, nope) = (c.mla_key_len, c.mla_val_len, c.kv_lora_rank, c.mla_key_len - c.n_rot);
+                    let (kl, cw, vl, vlat, nope) = (c.mla_key_len, c.mla_cache_len, c.mla_val_len, c.kv_lora_rank, c.mla_key_len - c.n_rot);
                     let kb_head = kb.ty.row_bytes(kb.cols as u64) * (kb.rows / c.n_head);
                     let vb_head = vb.ty.row_bytes(vb.cols as u64) * (vb.rows / c.n_head);
                     for r in 0..nt {
                         let (hx, qrr, qbr, kvar, qcr, a512, attr, br) = (
                             p("h") + (4 * r * ne) as u64, p("qr") + (4 * r * c.q_lora_rank) as u64,
-                            p("qb") + (4 * r * c.n_head * kl) as u64, p("kva") + (4 * r * kl) as u64,
-                            p("qc") + (4 * r * c.n_head * kl) as u64, p("att512") + (4 * r * c.n_head * vlat) as u64,
+                            p("qb") + (4 * r * c.n_head * kl) as u64, p("kva") + (4 * r * cw) as u64,
+                            p("qc") + (4 * r * c.n_head * cw) as u64, p("att512") + (4 * r * c.n_head * vlat) as u64,
                             p("att") + (4 * r * c.n_head * vl) as u64, p("beta") + (4 * r * c.n_head) as u64,
                         );
                         let srow = step + (8 * r) as u64;
@@ -5369,18 +5369,18 @@ impl<'a> GpuModel<'a> {
                         g.rms_norm(qrr, c.q_lora_rank, qa_norm.ptr, qrr, c.q_lora_rank, c.q_lora_rank, 1, eps)?;
                         g.gemv(qb, qrr, qbr)?;
                         g.gemv(kva, hx, kvar)?;
-                        g.rms_norm(kvar, kl, kva_norm.ptr, kvar, kl, vlat, 1, eps)?;
+                        g.rms_norm(kvar, cw, kva_norm.ptr, kvar, cw, vlat, 1, eps)?;
                         g.ling_rope(qbr, kl, c.n_head, c.n_head, nope, c.n_rot, srow, c.rope_base)?;
-                        g.ling_rope(kvar, kl, 1, 1, vlat, c.n_rot, srow, c.rope_base)?;
-                        g.ling_kvstore_cnt(kvar, kc[self.cur].addr(), srow, p("cnt"), r, kl)?;
+                        g.ling_rope(kvar, cw, 1, 1, vlat, c.n_rot, srow, c.rope_base)?;
+                        g.ling_kvstore_cnt(kvar, kc[self.cur].addr(), srow, p("cnt"), r, cw)?;
                         for h in 0..c.n_head {
                             let mut w = kb.clone();
                             w.ptr += (h * kb_head) as u64;
                             w.rows = vlat;
-                            g.gemv(&w, qbr + (4 * h * kl) as u64, qcr + (4 * h * kl) as u64)?;
+                            g.gemv(&w, qbr + (4 * h * kl) as u64, qcr + (4 * h * cw) as u64)?;
                         }
                         g.ling_qscale(qcr, qbr, c.n_head, 1.0 / (kl as f32).sqrt())?;
-                        g.mla_attn(qcr, kc[self.cur].addr(), 0, p("cnt") + (4 * r) as u64, a512, 1, c.n_head, kl, vlat, 0, self.ctx, 0, 0, 1.0)?;
+                        g.mla_attn(qcr, kc[self.cur].addr(), 0, p("cnt") + (4 * r) as u64, a512, 1, c.n_head, cw, vlat, 0, self.ctx, 0, 0, 1.0)?;
                         g.gemv(gate, hx, br)?;
                         for h in 0..c.n_head {
                             let mut w = vb.clone();
