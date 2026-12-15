@@ -5348,8 +5348,10 @@ impl<'a> GpuModel<'a> {
                     ensure!(self.rows.is_empty() && self.rope_offset == 0 && !self.mrope && kw == 0,
                         "Ling MLA decode supports single-slot rows only (no --parallel slots, M-RoPE or windowed KV)");
                     let (kl, cw, vl, vlat, nope) = (c.mla_key_len, c.mla_cache_len, c.mla_val_len, c.kv_lora_rank, c.mla_key_len - c.n_rot);
-                    let kb_head = kb.ty.row_bytes(kb.cols as u64) * (kb.rows / c.n_head);
-                    let vb_head = vb.ty.row_bytes(vb.cols as u64) * (vb.rows / c.n_head);
+                    // The fused kernels index rows as h * rows_per_head + row, so they take the per-row byte
+                    // stride (136 for Q8_0 k_b, 420 for Q6_K v_b), not a whole head's bytes.
+                    let kb_row = kb.ty.row_bytes(kb.cols as u64);
+                    let vb_row = vb.ty.row_bytes(vb.cols as u64);
                     let hq = if mixer_gemm || dense.is_some() { 0 } else { p("hq") };
                     let (qrr, qbr, kvar, qcr, a512, attr, br) = (p("qr"), p("qb"), p("kva"), p("qc"), p("att512"), p("att"), p("beta"));
                     // Every projection reads its weights once for the whole batch; k_b and v_b run a block a (head,
@@ -5362,10 +5364,10 @@ impl<'a> GpuModel<'a> {
                     g.ling_rope(qbr, kl, nt * c.n_head, c.n_head, nope, c.n_rot, step, c.rope_base)?;
                     g.ling_rope(kvar, cw, nt, 1, vlat, c.n_rot, step, c.rope_base)?;
                     g.ling_kvstore_cnt_rows(kvar, kc[self.cur].addr(), step, p("cnt"), nt, cw)?;
-                    g.ling_kb_absorb(kb.ptr, qbr, qcr, c.n_head, kl, cw, vlat, nope, 1.0 / (kl as f32).sqrt(), kb_head, nt)?;
+                    g.ling_kb_absorb(kb.ptr, qbr, qcr, c.n_head, kl, cw, vlat, nope, 1.0 / (kl as f32).sqrt(), kb_row, nt)?;
                     g.mla_attn(qcr, kc[self.cur].addr(), 0, p("cnt"), a512, nt, c.n_head, cw, vlat, 0, self.ctx, 0, 0, 1.0)?;
                     g.gemvq(gate, p("h"), ne, hq, br, c.n_head, nt)?;
-                    g.ling_vb_gate(vb.ptr, a512, br, attr, c.n_head, vlat, vl, vb_head, nt)?;
+                    g.ling_vb_gate(vb.ptr, a512, br, attr, c.n_head, vlat, vl, vb_row, nt)?;
                     g.quant_xq(attr, c.n_head * vl, c.n_head * vl, nt, p("oq"))?;
                     g.gemvq(o, attr, c.n_head * vl, p("oq"), p("mix"), ne, nt)?;
                 }

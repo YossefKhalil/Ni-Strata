@@ -1159,8 +1159,9 @@ impl GpuModel<'_> {
                     let (kl, cw, vl, vlat, nope) = (c.mla_key_len, c.mla_cache_len, c.mla_val_len, c.kv_lora_rank, c.mla_key_len - c.n_rot);
                     // The gate row goes in `a` after the attention (qc is dead by then); `qr` rides in `e`.
                     let (qr0, gt0) = (at(l.e), at(l.a));
-                    let kb_head = kb.ty.row_bytes(kb.cols as u64) * (kb.rows / nh);
-                    let vb_head = vb.ty.row_bytes(vb.cols as u64) * (vb.rows / nh);
+                    // Per-row byte strides, as the fused kernels index h * rows_per_head + row.
+                    let kb_row = kb.ty.row_bytes(kb.cols as u64);
+                    let vb_row = vb.ty.row_bytes(vb.cols as u64);
                     g.gemm_dense(qa, t, hm, ne, qr0, c.q_lora_rank, bf)?;
                     g.rms_norm(qr0, c.q_lora_rank, qa_norm.ptr, qr0, c.q_lora_rank, c.q_lora_rank, t, eps)?;
                     g.gemm_dense(qb, t, qr0, c.q_lora_rank, at(l.b), nh * kl, 0)?;
@@ -1171,10 +1172,10 @@ impl GpuModel<'_> {
                     g.ling_kvstore_cnt_rows(at(l.c), kc[self.cur].addr(), step, pf.ints.addr(), t, cw)?;
                     // A block a (head, row) reads the absorbed k_b once and finishes the query, and the same for v_b
                     // with the gate, instead of 16 GEMVs for every token.
-                    g.ling_kb_absorb(kb.ptr, at(l.b), at(l.a), nh, kl, cw, vlat, nope, 1.0 / (kl as f32).sqrt(), kb_head, t)?;
+                    g.ling_kb_absorb(kb.ptr, at(l.b), at(l.a), nh, kl, cw, vlat, nope, 1.0 / (kl as f32).sqrt(), kb_row, t)?;
                     g.mla_attn(at(l.a), kc[self.cur].addr(), 0, pf.ints.addr(), at(l.d), t, nh, cw, vlat, 0, pos0 + t, 0, 0, 1.0)?;
                     g.gemm_dense(gate, t, hm, ne, gt0, nh, SAME_X)?;
-                    g.ling_vb_gate(vb.ptr, at(l.d), gt0, at(l.b), nh, vlat, vl, vb_head, t)?;
+                    g.ling_vb_gate(vb.ptr, at(l.d), gt0, at(l.b), nh, vlat, vl, vb_row, t)?;
                     g.gemm_dense(o, t, at(l.b), nh * vl, mx, ne, mact | bf)?;
                     pp.mark(&**g, pf_prof::ATTN)?;
                 }
