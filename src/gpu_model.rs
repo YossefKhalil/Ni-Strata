@@ -1339,7 +1339,6 @@ impl<'a> GpuModel<'a> {
                     } else { None },
                 }
             }
-            }
         };
             let ffn = if c.is_moe_layer(il) {
                 let shared = if m.w.layer(il, "ffn_up_shexp.weight").is_ok() {
