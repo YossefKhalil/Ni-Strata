@@ -7412,6 +7412,378 @@ extern "C" __global__ void minicpm5_moe_route(const float* p, int n, int k, floa
     if (threadIdx.x == 0) *(volatile unsigned int*)mb = seq;
 }
 
+// ---- Ling-3.0-tiny (bailingmoe3) -------------------------------------------------
+// KDA recurrent step: block = one head, thread i = key dim i of dk (128). State s[h] is [j][i] (value-major).
+// Decay per key dim exp(lb * sigmoid((g + dt_bias) * a[h])); q (already L2-normalized) scaled by `scale`;
+// read-out after the rank-1 write. `snap` (null: none) also receives the state after the step.
+extern "C" __global__ void kda_step(const float* y, float* s, const float* beta, const float* g, const float* dtb,
+                                    const float* a, float* o, int nh, int dk, float lb, float scale, float* snap) {
+    int h = blockIdx.x, i = threadIdx.x;
+    __shared__ float qs[128], ks[128], vs[128], dec[128], sk[128], dl[128], op[128];
+    qs[i] = y[h * dk + i] * scale;
+    ks[i] = y[nh * dk + h * dk + i];
+    vs[i] = y[2 * nh * dk + h * dk + i];
+    dec[i] = expf(lb * sigmoid((g[h * dk + i] + dtb[h * dk + i]) * a[h]));
+    sk[i] = 0.0f;
+    op[i] = 0.0f;
+    __syncthreads();
+    float* sh = s + (size_t)h * dk * dk;
+    for (int j = 0; j < dk; j++) sh[j * dk + i] *= dec[i];
+    for (int j = 0; j < dk; j++) atomicAdd(&sk[j], sh[j * dk + i] * ks[i]);
+    __syncthreads();
+    dl[i] = (vs[i] - sk[i]) * sigmoid(beta[h]);
+    __syncthreads();
+    for (int j = 0; j < dk; j++) sh[j * dk + i] += ks[i] * dl[j];
+    if (snap) {
+        float* sp = snap + (size_t)h * dk * dk;
+        for (int j = 0; j < dk; j++) sp[j * dk + i] = sh[j * dk + i];
+    }
+    for (int j = 0; j < dk; j++) atomicAdd(&op[j], sh[j * dk + i] * qs[i]);
+    __syncthreads();
+    o[h * dk + i] = op[i];
+}
+
+// Adjacent-pair RoPE (Ling MLA): dims off..off+n_rot of each row, pairs (2p, 2p+1), block = n_rot/2 threads.
+extern "C" __global__ void ling_rope(float* x, int stride, int per, int off, int n_rot, const int* step, float base) {
+    int row = blockIdx.x, p = threadIdx.x;
+    int pos = step[0] + row / per;
+    double theta = (double)pos * pow((double)base, -2.0 * p / n_rot);
+    float sn = (float)sin(theta), cs = (float)cos(theta);
+    float* v = x + (size_t)row * stride + off + 2 * p;
+    float av = v[0], bv = v[1];
+    v[0] = av * cs - bv * sn;
+    v[1] = av * sn + bv * cs;
+}
+
+// f16 latent store at step[0] + row, and cnt[row] = step[0] + row + 1 for `mla_attn` (decode passes the row's
+// own step pair with row 0; a prefill chunk passes the chunk's first position with row = token in chunk).
+extern "C" __global__ void ling_kvstore_cnt(const float* x, u16* kc, const int* step, int* cnt, int row, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int pos = step[0] + row;
+    if (i < n) kc[(size_t)pos * n + i] = f2h(x[i]);
+    if (blockIdx.x == 0 && threadIdx.x == 0) cnt[row] = pos + 1;
+}
+
+// Absorbed query finish: qc[h][0..512) *= scale; qc[h][512..576) = qb[h][128..192) * scale (576 = 512 + 64).
+extern "C" __global__ void ling_qscale(float* qc, const float* qb, int nh, float scale) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= nh * 576) return;
+    int h = idx / 576, i = idx % 576;
+    qc[idx] = i < 512 ? qc[idx] * scale : qb[h * 192 + 128 + (i - 512)] * scale;
+}
+
+// Per-head sigmoid gate broadcast over the head dim.
+extern "C" __global__ void ling_gate_head(float* x, const float* gate, int nh, int hd) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < nh * hd) x[idx] *= sigmoid(gate[idx / hd]);
+}
+
+// Ling KDA fused depthwise conv over several decode rows: one thread a channel, rows in order, the (kw - 1) inputs
+// kept in registers. y[r] = silu(conv over the state and row r's input), the state pushed as `conv_silu` does; with
+// `snap` the state after each row (rollback's per-verify-position copy) also goes to snap[r * (kw - 1) * ch].
+extern "C" __global__ void ling_kda_conv(const float* x, float* state, const float* w, float* y, int ch, int kw,
+                                         int T, float* snap) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= ch) return;
+    float st[8];
+    for (int k = 0; k < kw - 1; k++) st[k] = state[k * ch + c];
+    for (int t = 0; t < T; t++) {
+        const float* xr = x + (size_t)t * ch;
+        float acc = 0.0f;
+        for (int k = 0; k < kw - 1; k++) acc += st[k] * w[c * kw + k];
+        acc += xr[c] * w[c * kw + kw - 1];
+        y[(size_t)t * ch + c] = silu(acc);
+        for (int k = 0; k < kw - 2; k++) st[k] = st[k + 1];
+        st[kw - 2] = xr[c];
+        if (snap) {
+            float* sp = snap + (size_t)t * (kw - 1) * ch;
+            for (int k = 0; k < kw - 1; k++) sp[k * ch + c] = st[k];
+        }
+    }
+    for (int k = 0; k < kw - 1; k++) state[k * ch + c] = st[k];
+}
+
+// Ling KDA recurrent step over several rows at once (decode and verify): block = one head, 1024 threads, lane =
+// threadIdx & 7, row j = threadIdx >> 3; a thread holds state s[h][j][lane + 8 k], k < 16, in registers, so a row is
+// a dot over its 8 lanes and no shared-memory atomics are needed. q (already L2-normalized) is scaled by `scale`;
+// the read-out follows the rank-1 write. `snap` (null: none) gets the state after each row at (t * nh + h) * dk * dk.
+extern "C" __global__ void __launch_bounds__(1024) ling_kda_step(const float* y, float* s, const float* beta,
+                                                                 const float* g, const float* dtb, const float* a,
+                                                                 float* o, int nh, int dk, float lb, float scale,
+                                                                 float* snap, int T, int ch3, int di, int nv) {
+    int h = blockIdx.x, tid = threadIdx.x, lane = tid & 7, j = tid >> 3;
+    __shared__ float qs[128], ks[128], dec[128];
+    float st[16];
+    float* sh = s + (size_t)h * dk * dk;
+#pragma unroll
+    for (int k = 0; k < 16; k++) st[k] = sh[j * dk + lane + 8 * k];
+    for (int t = 0; t < T; t++) {
+        const float* yt = y + (size_t)t * ch3;
+        if (tid < dk) {
+            int i = tid;
+            qs[i] = yt[h * dk + i] * scale;
+            ks[i] = yt[nh * dk + h * dk + i];
+            dec[i] = expf(lb * sigmoid((g[(size_t)t * di + h * dk + i] + dtb[h * dk + i]) * a[h]));
+        }
+        __syncthreads();
+        float acc = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 16; k++) {
+            int i = lane + 8 * k;
+            st[k] *= dec[i];
+            acc = fmaf(st[k], ks[i], acc);
+        }
+        for (int off = 1; off < 8; off <<= 1) acc += __shfl_xor_sync(0xffffffff, acc, off);
+        float dl = (yt[2 * nh * dk + h * dk + j] - acc) * sigmoid(beta[(size_t)t * nv + h]);
+        float av = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 16; k++) {
+            int i = lane + 8 * k;
+            st[k] = fmaf(ks[i], dl, st[k]);
+            av = fmaf(st[k], qs[i], av);
+        }
+        for (int off = 1; off < 8; off <<= 1) av += __shfl_xor_sync(0xffffffff, av, off);
+        if (snap) {
+            float* sp = snap + ((size_t)t * nh + h) * dk * dk;
+#pragma unroll
+            for (int k = 0; k < 16; k++) sp[j * dk + lane + 8 * k] = st[k];
+        }
+        if (lane == 0) o[(size_t)t * di + h * dk + j] = av;
+        __syncthreads();
+    }
+#pragma unroll
+    for (int k = 0; k < 16; k++) sh[j * dk + lane + 8 * k] = st[k];
+}
+
+// Ling KDA decay for a prompt chunk: dec[t][h][i] = exp(lb * sigmoid((g + dt_bias) * a[h])), one value a thread.
+extern "C" __global__ void ling_kda_decay(const float* g, const float* dtb, const float* a, float* dec, int n,
+                                          int dk, int nh, float lb) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int h = (i / dk) % nh, c = i % dk;
+    dec[i] = expf(lb * sigmoid((g[i] + dtb[h * dk + c]) * a[h]));
+}
+
+// Ling KDA recurrence over a prompt chunk: block = (head, 16 value rows), 128 threads, lane = threadIdx & 7, row j =
+// chunk * 16 + threadIdx >> 3; a thread holds the state of its value row in registers (16 key dims) and the block
+// walks the rows in order. y holds the L2-normalized [q | k | v] rows (ch3 apart), dec the decays, beta the gates.
+extern "C" __global__ void ling_kda_scan(const float* y, float* s, const float* beta, const float* dec, float* o,
+                                         int nh, int dk, int nv, int T, int ch3, int di, float scale) {
+    int h = blockIdx.x, chunk = blockIdx.y, tid = threadIdx.x, lane = tid & 7, jr = tid >> 3;
+    int j = chunk * 16 + jr;
+    __shared__ float qs[128], ks[128], ds[128];
+    float st[16];
+    float* sh = s + (size_t)h * dk * dk;
+#pragma unroll
+    for (int k = 0; k < 16; k++) st[k] = sh[j * dk + lane + 8 * k];
+    for (int t = 0; t < T; t++) {
+        const float* yt = y + (size_t)t * ch3;
+        if (tid < dk) {
+            int i = tid;
+            qs[i] = yt[h * dk + i] * scale;
+            ks[i] = yt[nh * dk + h * dk + i];
+            ds[i] = dec[(size_t)t * di + h * dk + i];
+        }
+        __syncthreads();
+        float acc = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 16; k++) {
+            int i = lane + 8 * k;
+            st[k] *= ds[i];
+            acc = fmaf(st[k], ks[i], acc);
+        }
+        for (int off = 1; off < 8; off <<= 1) acc += __shfl_xor_sync(0xffffffff, acc, off);
+        float dl = (yt[2 * nh * dk + h * dk + j] - acc) * sigmoid(beta[(size_t)t * nv + h]);
+        float av = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 16; k++) {
+            int i = lane + 8 * k;
+            st[k] = fmaf(ks[i], dl, st[k]);
+            av = fmaf(st[k], qs[i], av);
+        }
+        for (int off = 1; off < 8; off <<= 1) av += __shfl_xor_sync(0xffffffff, av, off);
+        if (lane == 0) o[(size_t)t * di + h * dk + j] = av;
+        __syncthreads();
+    }
+#pragma unroll
+    for (int k = 0; k < 16; k++) sh[j * dk + lane + 8 * k] = st[k];
+}
+
+// Ling absorbed MLA query finish for several rows: block = (head, row, 128 k_b rows); Q8_0 k_b rows (128 columns)
+// dot the row's q_nope in shared memory, all 512 outputs scaled by `scale`; the last cw - vlat outputs are
+// q_pe * scale, written by the first row block.
+extern "C" __global__ void ling_kb_absorb(const u8* kb, const float* qb, float* qc, int nh, int kl, int cw, int vlat,
+                                          int nope, float scale, int row_bytes) {
+    int h = blockIdx.x, t = blockIdx.y, row = blockIdx.z * blockDim.x + threadIdx.x;
+    const float* q = qb + ((size_t)t * nh + h) * kl;
+    __shared__ float xs[128];
+    for (int i = threadIdx.x; i < 128; i += blockDim.x) xs[i] = q[i];
+    __syncthreads();
+    float* out = qc + ((size_t)t * nh + h) * cw;
+    if (row < vlat) {
+        const u8* r = kb + ((size_t)h * vlat + row) * row_bytes;
+        float acc = 0.0f;
+        for (int b = 0; b < 4; b++) {
+            const u8* p = r + 34 * b;
+            float d = ldh(p);
+            const signed char* qs = (const signed char*)(p + 2);
+            int i0 = 32 * b;
+            float s = 0.0f;
+            for (int i = 0; i < 32; i++) s = fmaf((float)qs[i], xs[i0 + i], s);
+            acc = fmaf(s, d, acc);
+        }
+        out[row] = acc * scale;
+    }
+    if (blockIdx.z == 0) {
+        int nr = cw - vlat;
+        for (int i = threadIdx.x; i < nr; i += blockDim.x) out[vlat + i] = q[nope + i] * scale;
+    }
+}
+
+// Ling absorbed MLA value finish: block = (head, row); 128 threads, a thread an output row: Q6_K v_b rows (512
+// columns = two 256-value super-blocks) dot the row's latent attention output, then the head's sigmoid gate.
+extern "C" __global__ void ling_vb_gate(const u8* vb, const float* a, const float* gate, float* out, int nh,
+                                        int vlat, int vl, int row_bytes) {
+    int h = blockIdx.x, t = blockIdx.y, row = threadIdx.x;
+    if (row >= vl) return;
+    const u8* r = vb + ((size_t)h * vl + row) * row_bytes;
+    const float* x = a + ((size_t)t * nh + h) * vlat;
+    float acc = 0.0f;
+    for (int sb = 0; sb < vlat >> 8; sb++) {
+        const u8* blk = r + (size_t)sb * 210;
+        const float* xs = x + 256 * sb;
+        for (int sub = 0; sub < 32; sub++) {
+            float v[8];
+            deq8<14>(blk, sub, v);
+            int i0 = 8 * sub;
+            for (int i = 0; i < 8; i++) acc = fmaf(v[i], xs[i0 + i], acc);
+        }
+    }
+    out[((size_t)t * nh + h) * vl + row] = acc * sigmoid(gate[(size_t)t * nh + h]);
+}
+
+// Ling latent cache store for several rows: row r goes to position step[0] + r and cnt[r] = position + 1.
+extern "C" __global__ void ling_kvstore_cnt_rows(const float* x, u16* kc, const int* step, int* cnt, int T, int n) {
+    int row = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    int pos = step[0] + row;
+    if (i < n) kc[(size_t)pos * n + i] = f2h(x[(size_t)row * n + i]);
+    if (blockIdx.x == 0 && threadIdx.x == 0) cnt[row] = pos + 1;
+}
+
+// Ling grouped selection: MiniCPM5's biased sigmoid ranking restricted to the `gused` best of `ngroups` groups
+// (score = sum of the group's two largest biased scores); weights stay the unbiased renormalized probs.
+__device__ void ling_topk_warp(const float* p, const float* bias, int n, int k, int ngroups, int gused,
+                               float extra_scale, int lane, int& id, float& w) {
+    __shared__ float sh_s[8][256], sh_p[8][256];
+    __shared__ unsigned int sh_m[8];
+    int warp = threadIdx.x >> 5;
+    for (int r = 0; r < TOPK_R; r++) {
+        int i = lane + 32 * r;
+        float prob = i < n ? 1.0f / (1.0f + expf(-p[i])) : 0.0f;
+        float score = i < n ? prob + bias[i] : -INFINITY;
+        if (i < n) { sh_s[warp][i] = score; sh_p[warp][i] = prob; }
+    }
+    __syncwarp();
+    if (lane == 0) {
+        int gs = n / ngroups;
+        unsigned int mask = 0;
+        for (int t = 0; t < gused; t++) {
+            int bg = -1;
+            float bv = -INFINITY;
+            for (int g = 0; g < ngroups; g++) {
+                if (mask >> g & 1u) continue;
+                float t1 = -INFINITY, t2 = -INFINITY;
+                for (int e = g * gs; e < (g + 1) * gs && e < n; e++) {
+                    float sv = sh_s[warp][e];
+                    if (sv > t1) { t2 = t1; t1 = sv; } else if (sv > t2) t2 = sv;
+                }
+                float sc = t1 == -INFINITY ? -INFINITY : (t2 == -INFINITY ? t1 : t1 + t2);
+                if (sc > bv) { bv = sc; bg = g; }
+            }
+            if (bg >= 0) mask |= 1u << bg;
+        }
+        sh_m[warp] = mask;
+    }
+    __syncwarp();
+    unsigned int mask = sh_m[warp];
+    int gs = n / ngroups;
+    float prob[TOPK_R], score[TOPK_R];
+    for (int r = 0; r < TOPK_R; r++) {
+        int i = lane + 32 * r;
+        prob[r] = i < n ? sh_p[warp][i] : 0.0f;
+        score[r] = i < n && (mask >> (i / gs) & 1u) ? sh_s[warp][i] : -INFINITY;
+    }
+    unsigned taken = 0;
+    float sum = 0.0f, mine = 0.0f;
+    id = 0;
+    for (int j = 0; j < k; j++) {
+        unsigned bk = 0, bi = 0xffffffffu;
+        for (int r = 0; r < TOPK_R; r++) {
+            unsigned i = lane + 32 * r;
+            unsigned key = ink_f2key(score[r]);
+            if (i < n && !(taken >> r & 1) && key > bk) { bk = key; bi = i; }
+        }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+        unsigned mk = warp_max_u(bk);
+        bi = warp_min_u(bk == mk ? bi : 0xffffffffu);
+#else
+        unsigned mk = __reduce_max_sync(0xffffffff, bk);
+        bi = __reduce_min_sync(0xffffffff, bk == mk ? bi : 0xffffffffu);
+#endif
+        float selected = 0.0f;
+        if ((bi & 31) == lane) { taken |= 1u << (bi >> 5); selected = prob[bi >> 5]; }
+        selected = __shfl_sync(0xffffffff, selected, bi & 31);
+        if (lane == j) { id = bi; mine = selected; }
+        sum += selected;
+    }
+    float scale = 1.0f / fmaxf(sum, 6.103515625e-5f);
+    if (extra_scale != 0.0f) scale *= extra_scale;
+    w = mine * scale;
+}
+
+extern "C" __global__ void ling_router_topk(const float* p, const float* bias, int n, int k, int ngroups, int gused,
+                                            float extra_scale, int* ids, float* wts) {
+    int row = blockIdx.x, lane = threadIdx.x & 31, id;
+    float weight;
+    ling_topk_warp(p + (size_t)row * n, bias, n, k, ngroups, gused, extra_scale, lane, id, weight);
+    if (lane < k) { ids[(size_t)row * k + lane] = id; wts[(size_t)row * k + lane] = weight; }
+}
+
+extern "C" __global__ void ling_moe_route(const float* p, int n, int k, float extra_scale, const int* table, int* ids,
+                                          float* wts, int* slots, float* wh, const float* h, unsigned int* mb, int nh,
+                                          int h_off, const int* step, int T, int* pid, int sigmoid, int* hid, int hmin,
+                                          const float* bias, int ngroups, int gused) {
+    __shared__ int miss;
+    int lane = threadIdx.x & 31, kt = k * T;
+    unsigned int seq = step[1];
+    if (threadIdx.x == 0) miss = 0;
+    __syncthreads();
+    for (int t = threadIdx.x >> 5; t < T; t += blockDim.x >> 5) {
+        int id;
+        float w;
+        ling_topk_warp(p + (size_t)t * n, bias, n, k, ngroups, gused, extra_scale, lane, id, w);
+        int s = lane < k ? table[id] : 0;
+        unsigned missed = __ballot_sync(0xffffffffu, lane < k && s < 0);
+        int host = hid && hmin > 0 && __popc(missed) >= hmin ? 31 - __clz(missed) : -1;
+        if (lane < k) {
+            int o = t * k + lane;
+            ids[o] = id; wts[o] = w; slots[o] = s; wh[o] = s >= 0 || lane == host ? w : 0.0f;
+            if (hid) hid[o] = lane == host ? id : -1;
+            if (mb) { mb[32 + o] = id; mb[32 + kt + o] = __float_as_uint(w); mb[32 + 2 * kt + o] = lane == host ? -2 : s; }
+            if (pid && t == T - 1) pid[lane] = id;
+            if (s < 0) miss = 1;
+        }
+    }
+    __syncthreads();
+    if (!mb) return;
+    if (threadIdx.x == 0) mb[1] = T;
+    if (!miss) { if (threadIdx.x == 0) ((volatile unsigned int*)mb)[2] = seq; return; }
+    for (int i = threadIdx.x; i < nh * T; i += blockDim.x) mb[h_off + i] = __float_as_uint(h[i]);
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) *(volatile unsigned int*)mb = seq;
+}
+
 // Hint into L2 the cached expert of each of the `k` experts `ids` (the previous token's routing of a layer), whole
 // slot lines: the next layer's GEMVs may then find their rows in L2. `table[e] < 0` (expert on the CPU) is skipped.
 // One block per expert (grid.y) and line range (grid.x). STRATA_MOE_PREFETCH=1 only; a hint, never a correctness

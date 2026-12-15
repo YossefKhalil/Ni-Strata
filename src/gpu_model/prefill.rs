@@ -128,7 +128,14 @@ fn plan(m: &Model, chunk: usize) -> Plan {
     let (h, base) = (hd * chunk, (hd + ne) * chunk); // x (hc_n streams a token) at 0, then h
     let mut at = base;
     let mut take = |n: usize| { let o = at; at += n * chunk; o };
-    let (a, b, c2, d, e) = (take((2 * q).max(channels).max(2 * ne)), take(q.max(c.ssm_d_inner)), take(channels.max(3 * kv).max(if c.idx_top_k > 0 { (1 + 2 * super::QSA_H) * super::QSA_D } else { 0 })), take(q.max(c.ssm_d_inner)), take(2 * nv));
+    // Ling's absorbed query row (nh * cache_len wide) and latent output (nh * kv_lora) need wider a/d regions,
+    // and its KDA decay input (`fa`) plus beta ride in `e`.
+    let ling = c.arch == "bailingmoe3";
+    let (a, b, c2, d, e) = (take((2 * q).max(channels).max(2 * ne).max(if ling { c.n_head * c.mla_cache_len } else { 0 })),
+        take(q.max(c.ssm_d_inner).max(if ling { c.n_head * c.mla_key_len } else { 0 })),
+        take(channels.max(3 * kv).max(if c.idx_top_k > 0 { (1 + 2 * super::QSA_H) * super::QSA_D } else { 0 })),
+        take(q.max(c.ssm_d_inner).max(if ling { c.n_head * c.kv_lora_rank } else { 0 })),
+        take(if ling { c.ssm_d_inner + nv } else { 2 * nv }));
     let mix_end = at;
     at = base;
     let mut take = |n: usize| { let o = at; at += n * chunk; o };
@@ -1125,6 +1132,52 @@ impl GpuModel<'_> {
                     g.gemm_dense(o, t, rot(at(l.d), nh * hd, 0, t)?, nh * hd, mx, ne, mact)?;
                     pp.mark(&**g, pf_prof::ATTN)?;
                 }
+                Mixer::Kda { q, k, v, fa, ga, beta, dt_bias, a, conv_w, norm, out, conv, s, .. } => {
+                    anyhow::ensure!(rows.is_none(), "Ling prefill currently supports one sequence");
+                    let di = c.ssm_d_inner;
+                    let ch3 = 3 * di;
+                    let (eb, eg) = (at(l.e), at(l.e + n * di));
+                    g.gemm_dense(q, t, hm, ne, at(l.a), di, bf)?;
+                    g.gemm_dense(k, t, hm, ne, at(l.a + di), di, SAME_X | bf)?;
+                    g.gemm_dense(v, t, hm, ne, at(l.a + 2 * di), di, SAME_X | bf)?;
+                    g.gemm_dense(fa, t, hm, ne, eb, di, SAME_X | bf)?;
+                    g.gemm_dense(ga, t, hm, ne, at(l.b), di, SAME_X | bf)?;
+                    g.gemm_dense(beta, t, hm, ne, eg, nv, SAME_X | bf)?;
+                    g.conv_seq(at(l.a), conv[self.cur].addr(), conv_w.ptr, at(l.c), ch3, c.ssm_conv, t, 0, 0)?;
+                    g.l2_norm(at(l.c), dk, 2 * nk, ch3, t * 2 * nk, eps)?;
+                    // The recurrence itself stays sequential within a head, but the heads and the value rows run in
+                    // parallel: one kernel walks the whole chunk, the decay replacing the `f_a` row it reads.
+                    let scale = 1.0 / (dk as f32).sqrt();
+                    g.ling_kda_decay(eb, dt_bias.ptr, a.ptr, eb, t * di, dk, nk, c.kda_lower_bound)?;
+                    g.ling_kda_scan(at(l.c), s[self.cur].addr(), eg, eb, at(l.d), nk, dk, nv, t, ch3, di, scale)?;
+                    g.norm_gate_sig(at(l.d), norm.ptr, at(l.b), dk, t * nk, eps, 0)?;
+                    g.gemm_dense(out, t, at(l.d), di, mx, ne, mact | bf)?;
+                    pp.mark(&**g, pf_prof::DELTA)?;
+                }
+                Mixer::Mla { qa, qa_norm, qb, kva, kva_norm, kb, vb, gate, o, kc } => {
+                    anyhow::ensure!(rows.is_none(), "Ling prefill currently supports one sequence");
+                    let (kl, cw, vl, vlat, nope) = (c.mla_key_len, c.mla_cache_len, c.mla_val_len, c.kv_lora_rank, c.mla_key_len - c.n_rot);
+                    // The gate row goes in `a` after the attention (qc is dead by then); `qr` rides in `e`.
+                    let (qr0, gt0) = (at(l.e), at(l.a));
+                    let kb_head = kb.ty.row_bytes(kb.cols as u64) * (kb.rows / nh);
+                    let vb_head = vb.ty.row_bytes(vb.cols as u64) * (vb.rows / nh);
+                    g.gemm_dense(qa, t, hm, ne, qr0, c.q_lora_rank, bf)?;
+                    g.rms_norm(qr0, c.q_lora_rank, qa_norm.ptr, qr0, c.q_lora_rank, c.q_lora_rank, t, eps)?;
+                    g.gemm_dense(qb, t, qr0, c.q_lora_rank, at(l.b), nh * kl, 0)?;
+                    g.gemm_dense(kva, t, hm, ne, at(l.c), cw, SAME_X)?;
+                    g.rms_norm(at(l.c), cw, kva_norm.ptr, at(l.c), cw, vlat, t, eps)?;
+                    g.ling_rope(at(l.b), kl, t * nh, nh, nope, c.n_rot, step, c.rope_base)?;
+                    g.ling_rope(at(l.c), cw, t, 1, vlat, c.n_rot, step, c.rope_base)?;
+                    g.ling_kvstore_cnt_rows(at(l.c), kc[self.cur].addr(), step, pf.ints.addr(), t, cw)?;
+                    // A block a (head, row) reads the absorbed k_b once and finishes the query, and the same for v_b
+                    // with the gate, instead of 16 GEMVs for every token.
+                    g.ling_kb_absorb(kb.ptr, at(l.b), at(l.a), nh, kl, cw, vlat, nope, 1.0 / (kl as f32).sqrt(), kb_head, t)?;
+                    g.mla_attn(at(l.a), kc[self.cur].addr(), 0, pf.ints.addr(), at(l.d), t, nh, cw, vlat, 0, pos0 + t, 0, 0, 1.0)?;
+                    g.gemm_dense(gate, t, hm, ne, gt0, nh, SAME_X)?;
+                    g.ling_vb_gate(vb.ptr, at(l.d), gt0, at(l.b), nh, vlat, vl, vb_head, t)?;
+                    g.gemm_dense(o, t, at(l.b), nh * vl, mx, ne, mact | bf)?;
+                    pp.mark(&**g, pf_prof::ATTN)?;
+                }
             }
             probe(&mut tr, "| mixer", &pf.slab, x, d, t)?;
             if let Some((_, mhc_a, mhc_f)) = &ly.mhc {
@@ -1182,10 +1235,10 @@ impl GpuModel<'_> {
                         if let Some(s) = shared { if let Some(gi) = &s.gate_inp { g.gemm_dense(gi, t, h, ne, at(l.sg), 1, SAME_X)?; } }
                         Ok(())
                     })?;
-                    if let Some(bias) = bias {
-                        g.minicpm5_router_topk(at(l.rl), bias.ptr, c.n_expert, k, c.expert_weights_scale, ids_d, at(l.wts), t)?;
-                    } else {
-                        g.router_topk(at(l.rl), c.n_expert, k, c.expert_weights_scale, ids_d, at(l.wts), t, c.router_sigmoid)?;
+                    match bias {
+                        Some(bias) if c.arch == "bailingmoe3" => g.ling_router_topk(at(l.rl), bias.ptr, c.n_expert, k, c.expert_weights_scale, ids_d, at(l.wts), t, c.expert_group_count, c.expert_group_used)?,
+                        Some(bias) => g.minicpm5_router_topk(at(l.rl), bias.ptr, c.n_expert, k, c.expert_weights_scale, ids_d, at(l.wts), t)?,
+                        None => g.router_topk(at(l.rl), c.n_expert, k, c.expert_weights_scale, ids_d, at(l.wts), t, c.router_sigmoid)?,
                     }
                     let (sh, sg) = match shared {
                         Some(s) => {
@@ -1621,7 +1674,7 @@ impl GpuModel<'_> {
                 g.put(&pos.iter().flat_map(|&p| [p as i32, 0]).collect::<Vec<_>>(), &bt.step, 0)?;
                 let mut table = vec![0u64; q.layers.len() * 2 * bt.rows];
                 for (i, ly) in q.layers.iter().enumerate() {
-                    let (a, b) = match &ly.mixer { Mixer::Attn { kc, vc, .. } => (kc, vc), Mixer::Delta { conv, s, .. } => (conv, s) };
+                    let (a, b) = match &ly.mixer { Mixer::Attn { kc, vc, .. } => (kc, vc), Mixer::Delta { conv, s, .. } => (conv, s), Mixer::Kda { conv, s, .. } => (conv, s), Mixer::Mla { kc, .. } => (kc, kc) };
                     for (r, &(sl, ..)) in rows.iter().enumerate() { table[(i * bt.rows + r) * 2..][..2].copy_from_slice(&[a[sl].addr(), b[sl].addr()]); }
                 }
                 g.put(&table, &bt.kvt, 0)?;

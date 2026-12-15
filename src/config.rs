@@ -4,7 +4,7 @@ use crate::gguf::Gguf;
 use anyhow::{Context, bail, ensure};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LayerKind { Delta, Attn }
+pub enum LayerKind { Delta, Attn, Kda, Mla }
 
 /// Standalone EAGLE3 1-layer draft head parameters.
 #[derive(Clone, Debug)]
@@ -83,6 +83,8 @@ fn arch(name: &str) -> Option<Arch> {
         // Recursive Flint: Qwen-style attention with sliding windows, per-head QK norms and attention sinks.
         "flint" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
         "qwen3" | "qwen3moe" | "minicpm5_moe" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
+        // Ling-3.0-tiny: KDA layers with absorbed-MLA layers where `attention.head_count_kv` is 1 (see `from_gguf`).
+        "bailingmoe3" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
         _ => return None,
     })
 }
@@ -327,6 +329,23 @@ pub struct ModelConfig {
     pub expert_weights_scale: f32,
     /// Router activation is sigmoid (Flint) instead of softmax.
     pub router_sigmoid: bool,
+    /// Absorbed-MLA geometry (`bailingmoe3`; 0 for other architectures): the KV latent rank in the cache row, the
+    /// Q-LoRA bottleneck, the per-head query length (nope + rope) and the per-head value length after `v_b`.
+    pub kv_lora_rank: usize,
+    pub q_lora_rank: usize,
+    /// Per-head query length (nope + rope, 192 for Ling).
+    pub mla_key_len: usize,
+    pub mla_val_len: usize,
+    /// Latent cache row width (kv_lora + rope, 576 for Ling; `attention.key_length`).
+    pub mla_cache_len: usize,
+    /// Grouped expert selection (`bailingmoe3`): experts are ranked within groups of `n_expert / group_count`, the
+    /// best `group_used` groups (by their top-2 selection scores) stay eligible.
+    pub expert_group_count: usize,
+    pub expert_group_used: usize,
+    /// Selected expert weights are renormalized to sum 1 before `expert_weights_scale` (Ling).
+    pub expert_weights_norm: bool,
+    /// KDA decay gate lower bound (`kda.gate_lower_bound`, negative for Ling; unused elsewhere).
+    pub kda_lower_bound: f32,
     /// The rotation of the routed experts' inputs (Gyro files), if the file asks for one.
     pub hadamard: Option<Hadamard>,
     /// Sliding-window width for the layers flagged in `swa` (0 = all layers are dense).
@@ -376,7 +395,7 @@ impl ModelConfig {
         let arch = g.get("general.architecture")?.as_str().context("general.architecture")?.to_string();
         let Some(a) = self::arch(&arch) else {
             ensure!(!OWN_ARCHS.contains(&arch.as_str()), "'{arch}' models run with chat, generate, bench and serve only");
-            bail!("unsupported architecture '{arch}' (supported: qwen3, qwen3moe, qwen3next, qwen35, qwen35moe, qwen4exp, flint, sensenova_loop, minicpm5_moe)")
+            bail!("unsupported architecture '{arch}' (supported: qwen3, qwen3moe, qwen3next, qwen35, qwen35moe, qwen4exp, flint, sensenova_loop, minicpm5_moe, bailingmoe3)")
         };
         let opt = |k: &str| g.meta.get(&format!("{arch}.{k}")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let req = |k: &str| -> anyhow::Result<usize> {
@@ -396,7 +415,18 @@ impl ModelConfig {
                 _ => v.as_u64().unwrap_or(0) != 0,
             }).collect()))
         };
-        let layers: Vec<LayerKind> = if let Some(rec) = flags("attention.recurrent_layers")? {
+        let layers: Vec<LayerKind> = if arch == "bailingmoe3" {
+            // `attention.head_count_kv` is a per-layer array: 1 marks an absorbed-MLA layer, 0 a KDA layer.
+            let key = format!("{arch}.attention.head_count_kv");
+            let arr = g.meta.get(&key).and_then(|v| v.as_arr()).with_context(|| format!("{key}: not an array"))?;
+            anyhow::ensure!(arr.len() >= n_layer, "{key} has {} entries for {n_layer} layers", arr.len());
+            anyhow::ensure!(opt("attention.key_length") == opt("attention.kv_lora_rank") + opt("rope.dimension_count")
+                && opt("attention.key_length_mla") == opt("attention.value_length_mla") + opt("rope.dimension_count"),
+                "bailingmoe3: key_length {} / key_length_mla {} are not kv_lora_rank {} / value_length_mla {} + rope dimension_count {}",
+                opt("attention.key_length"), opt("attention.key_length_mla"), opt("attention.kv_lora_rank"),
+                opt("attention.value_length_mla"), opt("rope.dimension_count"));
+            arr[..n_layer].iter().map(|v| if v.as_u64().unwrap_or(0) != 0 { LayerKind::Mla } else { LayerKind::Kda }).collect()
+        } else if let Some(rec) = flags("attention.recurrent_layers")? {
             rec.into_iter().map(|r| if r { LayerKind::Delta } else { LayerKind::Attn }).collect()
         } else if a.hybrid {
             let every = match opt("full_attention_interval") { 0 => 4, v => v };
@@ -404,10 +434,19 @@ impl ModelConfig {
         } else {
             vec![LayerKind::Attn; n_layer]
         };
-        let has_delta = layers.contains(&LayerKind::Delta);
+        let has_delta = layers.contains(&LayerKind::Delta) || layers.contains(&LayerKind::Kda);
         let ssm = |k: &str| if has_delta { req(k) } else { Ok(opt(k)) };
         let (n_embd, n_head) = (req("embedding_length")?, req("attention.head_count")?);
-        let head_dim = match opt("attention.key_length") { 0 => n_embd / n_head, v => v };
+        // Ling's `attention.key_length` is the 576-wide MLA cache row, not a head dimension the generic sizing may
+        // use; its heads (KDA state and MLA values) are `kda.head_dim` wide.
+        let head_dim = if arch == "bailingmoe3" {
+            let dk = opt("kda.head_dim");
+            let dk = if dk == 0 { opt("attention.value_length_mla") } else { dk };
+            anyhow::ensure!(dk > 0, "bailingmoe3: kda.head_dim missing");
+            dk
+        } else {
+            match opt("attention.key_length") { 0 => n_embd / n_head, v => v }
+        };
         let n_expert = opt("expert_count");
         anyhow::ensure!(n_expert <= 512, "{n_expert} experts (at most 512 supported)");
         let n_dense = opt("leading_dense_block_count");
@@ -495,7 +534,7 @@ impl ModelConfig {
             n_nextn,
             n_embd,
             n_head,
-            n_head_kv: req("attention.head_count_kv")?,
+            n_head_kv: if arch == "bailingmoe3" { 1 } else { req("attention.head_count_kv")? },
             head_dim,
             n_rot: match opt("rope.dimension_count") { 0 => head_dim, v => v },
             mrope_sections: g.meta.get(&format!("{arch}.rope.dimension_sections")).and_then(|v| v.as_arr()).and_then(|a| {
@@ -514,16 +553,27 @@ impl ModelConfig {
             n_ff_shexp: if arch == "minicpm5_moe" { opt("expert_feed_forward_length") * opt("expert_shared_count") } else { opt("expert_shared_feed_forward_length") },
             n_dense,
             expert_weights_scale: f("expert_weights_scale").unwrap_or(0.0),
-            router_sigmoid: matches!(arch.as_str(), "flint" | "minicpm5_moe") && opt("expert_gating_func") == 2,
+            router_sigmoid: matches!(arch.as_str(), "flint" | "minicpm5_moe" | "bailingmoe3") && opt("expert_gating_func") == 2,
+            kv_lora_rank: opt("attention.kv_lora_rank"),
+            q_lora_rank: opt("attention.q_lora_rank"),
+            mla_key_len: opt("attention.key_length_mla"),
+            mla_val_len: opt("attention.value_length_mla"),
+            mla_cache_len: opt("attention.key_length"),
+            expert_group_count: opt("expert_group_count"),
+            expert_group_used: opt("expert_group_used_count"),
+            expert_weights_norm: matches!(g.meta.get(&format!("{arch}.expert_weights_norm")), Some(v) if v.as_u64() == Some(1) || matches!(v, crate::gguf::Value::Bool(true))),
+            kda_lower_bound: f("kda.gate_lower_bound").unwrap_or(-5.0),
             hadamard: Hadamard::from_gguf(g)?,
             n_swa,
             swa,
             rope_layer,
             attn_sinks: g.tensors.contains_key("blk.0.attn_sinks.weight"),
-            ssm_d_inner: ssm("ssm.inner_size")?,
-            ssm_d_state: ssm("ssm.state_size")?,
-            ssm_n_group: ssm("ssm.group_count")?,
-            ssm_dt_rank: ssm("ssm.time_step_rank")?,
+            // Ling stores no `ssm.inner_size`/`state_size`/`group_count`/`time_step_rank`: the KDA geometry is
+            // `n_head` heads of `kda.head_dim` (2048 inner, 16 key heads, 16 value heads).
+            ssm_d_inner: if arch == "bailingmoe3" { n_head * head_dim } else { ssm("ssm.inner_size")? },
+            ssm_d_state: if arch == "bailingmoe3" { head_dim } else { ssm("ssm.state_size")? },
+            ssm_n_group: if arch == "bailingmoe3" { n_head } else { ssm("ssm.group_count")? },
+            ssm_dt_rank: if arch == "bailingmoe3" { n_head } else { ssm("ssm.time_step_rank")? },
             ssm_conv: ssm("ssm.conv_kernel")?,
             hc_n: opt("hyper_connection.count"),
             hc_rank: opt("hyper_connection.low_rank"),

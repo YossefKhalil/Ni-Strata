@@ -893,7 +893,7 @@ impl Gpu {
         // Per family: the largest static usage, dynamic opt-in and carveout seen, logged once after the load.
         let mut smem: BTreeMap<&'static str, (usize, Option<usize>, Option<i32>)> = BTreeMap::new();
         let carveout_mode = carveout_mode();
-        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string()]) {
+        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string(), "ling_moe_route".to_string(), "ling_router_topk".to_string(), "kda_step".to_string(), "ling_rope".to_string(), "ling_kvstore_cnt".to_string(), "ling_qscale".to_string(), "ling_gate_head".to_string(), "ling_kda_conv".to_string(), "ling_kda_step".to_string(), "ling_kda_decay".to_string(), "ling_kda_scan".to_string(), "ling_kb_absorb".to_string(), "ling_vb_gate".to_string(), "ling_kvstore_cnt_rows".to_string()]) {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
             let need = dyn_shmem_need(&n);
@@ -2499,7 +2499,10 @@ impl Backend for Gpu {
         // A prompt or split queries: 32 heads a block on the tensor cores (`mla_attn_tc`), else 4 (one warp a head).
         let tc = (nt > 1 || qp != 0) && nh % 32 == 0 && hd % 16 == 0 && vd % 32 == 0 && std::env::var_os("STRATA_MLA_SIMT").is_none();
         anyhow::ensure!(tc || (qp == 0 && qsc == 1.0), "mla_attn: split or scaled queries need the tensor-core kernel");
-        let hb = if tc { 32 } else { 4 };
+        // The scalar path takes 16 heads a block where its shared memory fits (Ling: 74 KB), so a block reads the KV
+        // cache once for all 16 heads instead of four times; 4 heads otherwise.
+        let simt16 = !tc && nh % 16 == 0 && 4 * 16 * hd + 128 * (hd / 2 + 1) <= self.max_smem as usize;
+        let hb = if tc { 32 } else if simt16 { 16 } else { 4 };
         let smem = if tc { 4 * 32 * (hd + 8) + 4 * (32 * 33 + 32 * 20 + 64) } else { 4 * hb * hd + 128 * (hd / 2 + 1) };
         anyhow::ensure!(hd % 2 == 0 && vd % 64 == 0 && vd <= 512 && vd <= hd && nh % hb == 0 && smem <= self.max_smem as usize, "mla_attn: unsupported shape nh={nh} hd={hd} vd={vd}");
         // Few queries (decode): split the keys so about 8 blocks run on each SM, at least 128 keys a split.
@@ -2510,7 +2513,7 @@ impl Backend for Gpu {
         let need = nt * nh * nsp * (vd + 2) * 4;
         if nsp > 1 && part.as_ref().is_none_or(|b| b.len() < need) { *part = Some(self.alloc(need)?); }
         let pa = if nsp > 1 { part.as_ref().unwrap().addr() } else { 0 };
-        let lc = LaunchConfig { grid_dim: (nt as u32, (nh / hb) as u32, nsp as u32), block_dim: (if tc { 256 } else { 128 }, 1, 1), shared_mem_bytes: smem as u32 };
+        let lc = LaunchConfig { grid_dim: (nt as u32, (nh / hb) as u32, nsp as u32), block_dim: (if tc { 256 } else { hb * 32 }, 1, 1), shared_mem_bytes: smem as u32 };
         if tc {
             launch!(self, "mla_attn_tc", lc, q, kc, idx, cnt, out, pa, nh as i32, hd as i32, vd as i32, ns as i32, nsp as i32, qp, qps as i32, qsc);
         } else {
@@ -2690,6 +2693,96 @@ impl Backend for Gpu {
 
     fn sigmoid_mul(&self, x: u64, gate: u64, n: usize) -> anyhow::Result<()> {
         launch!(self, "minicpm5_sigmoid_mul", cfg((n.div_ceil(256) as u32, 1), 256, 0), x, gate, n as i32);
+        Ok(())
+    }
+
+    fn ling_moe_route(&self, p: u64, bias: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, hid: u64, hmin: i32, ngroups: usize, gused: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(n <= 256 && k <= 32 && bias != 0 && ngroups >= 1 && ngroups <= 32 && gused <= ngroups, "Ling route: {n} experts in {ngroups} groups, top {k}");
+        launch!(self, "ling_moe_route", cfg((1, 1), 256, 0), p, n as i32, k as i32, extra_scale, table, ids, wts, slots, wh, h, mb, nh as i32, h_off as i32, step, t as i32, pid, 1i32, hid, hmin, bias, ngroups as i32, gused as i32);
+        Ok(())
+    }
+
+    fn ling_router_topk(&self, p: u64, bias: u64, n: usize, k: usize, extra_scale: f32, ids: u64, wts: u64, t: usize, ngroups: usize, gused: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(n <= 256 && k <= 32 && bias != 0 && ngroups >= 1 && ngroups <= 32 && gused <= ngroups, "Ling router: {n} experts in {ngroups} groups, top {k}");
+        launch!(self, "ling_router_topk", cfg((t as u32, 1), 32, 0), p, bias, n as i32, k as i32, ngroups as i32, gused as i32, extra_scale, ids, wts);
+        Ok(())
+    }
+
+    fn kda_step(&self, y: u64, s: u64, beta: u64, g: u64, dt_bias: u64, a: u64, o: u64, nh: usize, dk: usize, lb: f32, scale: f32, snap: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(dk == 128, "kda_step: head dim {dk} (the kernel takes 128)");
+        launch!(self, "kda_step", cfg((nh as u32, 1), 128, 0), y, s, beta, g, dt_bias, a, o, nh as i32, dk as i32, lb, scale, snap);
+        Ok(())
+    }
+
+    fn ling_rope(&self, x: u64, stride: usize, rows: usize, per: usize, off: usize, n_rot: usize, step: u64, base: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(n_rot % 2 == 0 && n_rot <= 512, "ling_rope: rotation dim {n_rot}");
+        launch!(self, "ling_rope", cfg((rows as u32, 1), (n_rot / 2) as u32, 0), x, stride as i32, per as i32, off as i32, n_rot as i32, step, base);
+        Ok(())
+    }
+
+    fn ling_kvstore_cnt(&self, x: u64, kc: u64, step: u64, cnt: u64, row: usize, n: usize) -> anyhow::Result<()> {
+        launch!(self, "ling_kvstore_cnt", cfg(((n.div_ceil(256)) as u32, 1), 256, 0), x, kc, step, cnt, row as i32, n as i32);
+        Ok(())
+    }
+
+    fn ling_qscale(&self, qc: u64, qb: u64, nh: usize, scale: f32) -> anyhow::Result<()> {
+        launch!(self, "ling_qscale", cfg((((nh * 576).div_ceil(256)) as u32, 1), 256, 0), qc, qb, nh as i32, scale);
+        Ok(())
+    }
+
+    fn ling_gate_head(&self, x: u64, gate: u64, nh: usize, hd: usize) -> anyhow::Result<()> {
+        launch!(self, "ling_gate_head", Self::grid(nh * hd), x, gate, nh as i32, hd as i32);
+        Ok(())
+    }
+
+    fn mla_reserve(&self, nh: usize, vd: usize, _ctx: usize) -> anyhow::Result<()> {
+        // `mla_attn` splits the keys so about 8 blocks run a token's heads on each SM: fewer than 8 * sms queries
+        // split at most 8 * sms / nt ways, and nt * nsp < 8 * sms + nt < 16 * sms.
+        let need = 16 * self.sms * nh * (vd + 2) * 4;
+        let mut part = self.mla_part.lock().unwrap();
+        if part.as_ref().is_none_or(|b| b.len() < need) { *part = Some(self.alloc(need)?); }
+        Ok(())
+    }
+
+    fn ling_kda_conv(&self, x: u64, state: u64, w: u64, y: u64, ch: usize, kw: usize, t: usize, snap: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(kw >= 2 && kw <= 8 && ch > 0, "ling_kda_conv: {ch} channels, {kw} taps");
+        launch!(self, "ling_kda_conv", cfg((ch.div_ceil(128) as u32, 1), 128, 0), x, state, w, y, ch as i32, kw as i32, t as i32, snap);
+        Ok(())
+    }
+
+    fn ling_kda_step_rows(&self, y: u64, s: u64, beta: u64, g: u64, dt_bias: u64, a: u64, o: u64, nh: usize, dk: usize, lb: f32, scale: f32, snap: u64, t: usize, ch3: usize, di: usize, nv: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(dk == 128 && nh > 0, "ling_kda_step_rows: head dim {dk} (the kernel takes 128)");
+        launch!(self, "ling_kda_step", cfg((nh as u32, 1), 1024, 0), y, s, beta, g, dt_bias, a, o, nh as i32, dk as i32, lb, scale, snap, t as i32, ch3 as i32, di as i32, nv as i32);
+        Ok(())
+    }
+
+    fn ling_kda_decay(&self, g: u64, dt_bias: u64, a: u64, dec: u64, n: usize, dk: usize, nh: usize, lb: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(dk == 128 && nh > 0, "ling_kda_decay: head dim {dk}");
+        launch!(self, "ling_kda_decay", Self::grid(n), g, dt_bias, a, dec, n as i32, dk as i32, nh as i32, lb);
+        Ok(())
+    }
+
+    fn ling_kda_scan(&self, y: u64, s: u64, beta: u64, dec: u64, o: u64, nh: usize, dk: usize, nv: usize, t: usize, ch3: usize, di: usize, scale: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(dk == 128 && nh > 0, "ling_kda_scan: head dim {dk} (the kernel takes 128)");
+        launch!(self, "ling_kda_scan", cfg((nh as u32, (dk / 16) as u32), 128, 0), y, s, beta, dec, o, nh as i32, dk as i32, nv as i32, t as i32, ch3 as i32, di as i32, scale);
+        Ok(())
+    }
+
+    fn ling_kb_absorb(&self, kb: u64, qb: u64, qc: u64, nh: usize, kl: usize, cw: usize, vlat: usize, nope: usize, scale: f32, row_bytes: usize, t: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(vlat == 512 && nope == 128 && row_bytes >= 4 * 34 && cw > vlat && nope + (cw - vlat) <= kl, "ling_kb_absorb: {vlat} x {row_bytes}, {cw} / {nope}");
+        let lc = LaunchConfig { grid_dim: (nh as u32, t as u32, (vlat / 128) as u32), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        launch!(self, "ling_kb_absorb", lc, kb, qb, qc, nh as i32, kl as i32, cw as i32, vlat as i32, nope as i32, scale, row_bytes as i32);
+        Ok(())
+    }
+
+    fn ling_vb_gate(&self, vb: u64, a: u64, gate: u64, out: u64, nh: usize, vlat: usize, vl: usize, row_bytes: usize, t: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(vl <= 1024 && vlat % 256 == 0 && row_bytes >= 2 * 210, "ling_vb_gate: {vl} rows of {vlat}, {row_bytes} bytes");
+        launch!(self, "ling_vb_gate", cfg((nh as u32, t as u32), vl as u32, 0), vb, a, gate, out, nh as i32, vlat as i32, vl as i32, row_bytes as i32);
+        Ok(())
+    }
+
+    fn ling_kvstore_cnt_rows(&self, x: u64, kc: u64, step: u64, cnt: u64, t: usize, n: usize) -> anyhow::Result<()> {
+        launch!(self, "ling_kvstore_cnt_rows", cfg((n.div_ceil(256) as u32, t as u32), 256, 0), x, kc, step, cnt, t as i32, n as i32);
         Ok(())
     }
 
