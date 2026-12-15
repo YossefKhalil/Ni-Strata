@@ -1254,12 +1254,10 @@ impl GpuModel<'_> {
                         if let Some(s) = shared { if let Some(gi) = &s.gate_inp { g.gemm_dense(gi, t, h, ne, at(l.sg), 1, SAME_X)?; } }
                         Ok(())
                     })?;
-                    if let Some(bias) = bias.filter(|_| c.arch == "bailingmoe3") {
-                        g.ling_router_topk(at(l.rl), bias.ptr, c.n_expert, k, c.expert_weights_scale, ids_d, at(l.wts), t, c.expert_group_count, c.expert_group_used)?;
-                    } else if let Some(bias) = bias {
-                        g.minicpm5_router_topk(at(l.rl), bias.ptr, c.n_expert, k, c.expert_weights_scale, ids_d, at(l.wts), t)?;
-                    } else {
-                        g.router_topk(at(l.rl), c.n_expert, k, c.expert_weights_scale, ids_d, at(l.wts), t, c.router_sigmoid)?;
+                    match bias {
+                        Some(bias) if c.arch == "bailingmoe3" => g.ling_router_topk(at(l.rl), bias.ptr, c.n_expert, k, c.expert_weights_scale, ids_d, at(l.wts), t, c.expert_group_count, c.expert_group_used)?,
+                        Some(bias) => g.minicpm5_router_topk(at(l.rl), bias.ptr, c.n_expert, k, c.expert_weights_scale, ids_d, at(l.wts), t)?,
+                        None => g.router_topk(at(l.rl), c.n_expert, k, c.expert_weights_scale, ids_d, at(l.wts), t, c.router_sigmoid)?,
                     }
                     let (sh, sg) = match shared {
                         Some(s) => {
