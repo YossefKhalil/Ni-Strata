@@ -1,0 +1,33 @@
+# Builds the Ling (bailingmoe3) branch for Windows x64 and uploads the binary.
+# No CUDA toolkit is needed: cudarc loads NVRTC and the driver at run time (dynamic-loading),
+# and src/cuda/kernels.cu is compiled on the user's machine on first run.
+name: ling-port
+on:
+  push:
+    branches: [ling-port]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    env:
+      RUSTFLAGS: -C target-cpu=x86-64-v3
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup update stable
+      - run: cargo build --release --locked
+      - name: Stage
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/rustingstrata.exe dist/
+          Get-Item dist/rustingstrata.exe | Select-Object Name, Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustingstrata-windows-x64-ling
+          path: dist/*
+          if-no-files-found: error
