@@ -602,10 +602,11 @@ pub trait Backend: Send {
     /// capture must never grow it).
     fn mla_reserve(&self, _nh: usize, _vd: usize, _ctx: usize) -> anyhow::Result<()> { Ok(()) }
     /// Ling KDA fused depthwise conv of `t` rows: one thread a channel, the inputs of `kw - 1` taps kept in registers;
-    /// `snap` (not 0) receives the state after each row, `(kw - 1) * ch` floats apart.
-    fn ling_kda_conv(&self, _x: u64, _state: u64, _w: u64, _y: u64, _ch: usize, _kw: usize, _t: usize, _snap: u64) -> anyhow::Result<()> { anyhow::bail!("{}: KDA conv not implemented", self.name()) }
-    /// Ling KDA recurrent step of `t` rows at once (see `kda_step`); `snap` gets the state after each row.
-    fn ling_kda_step_rows(&self, _y: u64, _s: u64, _beta: u64, _g: u64, _dt_bias: u64, _a: u64, _o: u64, _nh: usize, _dk: usize, _lb: f32, _scale: f32, _snap: u64, _t: usize, _ch3: usize, _di: usize, _nv: usize) -> anyhow::Result<()> { anyhow::bail!("{}: KDA step not implemented", self.name()) }
+    /// `snap` (not 0) receives the state after each row, `(kw - 1) * ch` floats apart, for the first `nsnap` rows.
+    fn ling_kda_conv(&self, _x: u64, _state: u64, _w: u64, _y: u64, _ch: usize, _kw: usize, _t: usize, _snap: u64, _nsnap: usize) -> anyhow::Result<()> { anyhow::bail!("{}: KDA conv not implemented", self.name()) }
+    /// Ling KDA recurrent step of `t` rows at once (see `kda_step`); `snap` gets the state after each of the first
+    /// `nsnap` rows.
+    fn ling_kda_step_rows(&self, _y: u64, _s: u64, _beta: u64, _g: u64, _dt_bias: u64, _a: u64, _o: u64, _nh: usize, _dk: usize, _lb: f32, _scale: f32, _snap: u64, _t: usize, _ch3: usize, _di: usize, _nv: usize, _nsnap: usize) -> anyhow::Result<()> { anyhow::bail!("{}: KDA step not implemented", self.name()) }
     /// Ling KDA decay for a prompt chunk, `t * di` values of `exp(lb * sigmoid((g + dt_bias) * a[h]))`.
     fn ling_kda_decay(&self, _g: u64, _dt_bias: u64, _a: u64, _dec: u64, _n: usize, _dk: usize, _nh: usize, _lb: f32) -> anyhow::Result<()> { anyhow::bail!("{}: KDA decay not implemented", self.name()) }
     /// Ling KDA recurrence over a prompt chunk in one pass (the rows are sequential, the heads and value rows parallel).

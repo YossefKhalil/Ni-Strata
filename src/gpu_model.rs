@@ -5336,11 +5336,11 @@ impl<'a> GpuModel<'a> {
                     g.gemvq(ga, p("h"), ne, hq, p("z"), di, nt)?;
                     g.gemvq(beta, p("h"), ne, hq, p("beta"), nv, nt)?;
                     let cs = if nt > 1 { snap.as_ref().map_or(0, |(sc, _)| sc.addr()) } else { 0 };
-                    g.ling_kda_conv(p("qkv"), conv[self.cur].addr(), conv_w.ptr, p("y"), ch3, c.ssm_conv, nt, cs)?;
+                    g.ling_kda_conv(p("qkv"), conv[self.cur].addr(), conv_w.ptr, p("y"), ch3, c.ssm_conv, nt, cs, self.nsnap)?;
                     g.l2_norm(p("y"), dk, 2 * nh, ch3, nt * 2 * nh, eps)?;
                     let ss = if nt > 1 { snap.as_ref().map_or(0, |(_, ss)| ss.addr()) } else { 0 };
                     g.ling_kda_step_rows(p("y"), s[self.cur].addr(), p("beta"), p("fa"), dt_bias.ptr, a.ptr, p("o"),
-                                         nh, dk, c.kda_lower_bound, 1.0 / (dk as f32).sqrt(), ss, nt, ch3, di, nv)?;
+                                         nh, dk, c.kda_lower_bound, 1.0 / (dk as f32).sqrt(), ss, nt, ch3, di, nv, self.nsnap)?;
                     let oq = g.norm_gate_sig(p("o"), norm.ptr, p("z"), dk, nt * nh, eps, p("oq"))?;
                     g.gemvq(out, p("o"), di, oq, p("mix"), ne, nt)?;
                 }

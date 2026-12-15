@@ -7482,7 +7482,7 @@ extern "C" __global__ void ling_gate_head(float* x, const float* gate, int nh, i
 // kept in registers. y[r] = silu(conv over the state and row r's input), the state pushed as `conv_silu` does; with
 // `snap` the state after each row (rollback's per-verify-position copy) also goes to snap[r * (kw - 1) * ch].
 extern "C" __global__ void ling_kda_conv(const float* x, float* state, const float* w, float* y, int ch, int kw,
-                                         int T, float* snap) {
+                                         int T, float* snap, int nsnap) {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= ch) return;
     float st[8];
@@ -7495,7 +7495,7 @@ extern "C" __global__ void ling_kda_conv(const float* x, float* state, const flo
         y[(size_t)t * ch + c] = silu(acc);
         for (int k = 0; k < kw - 2; k++) st[k] = st[k + 1];
         st[kw - 2] = xr[c];
-        if (snap) {
+        if (snap && t < nsnap) {
             float* sp = snap + (size_t)t * (kw - 1) * ch;
             for (int k = 0; k < kw - 1; k++) sp[k * ch + c] = st[k];
         }
@@ -7510,7 +7510,7 @@ extern "C" __global__ void ling_kda_conv(const float* x, float* state, const flo
 extern "C" __global__ void __launch_bounds__(1024) ling_kda_step(const float* y, float* s, const float* beta,
                                                                  const float* g, const float* dtb, const float* a,
                                                                  float* o, int nh, int dk, float lb, float scale,
-                                                                 float* snap, int T, int ch3, int di, int nv) {
+                                                                 float* snap, int T, int nsnap, int ch3, int di, int nv) {
     int h = blockIdx.x, tid = threadIdx.x, lane = tid & 7, j = tid >> 3;
     __shared__ float qs[128], ks[128], dec[128];
     float st[16];
@@ -7543,7 +7543,7 @@ extern "C" __global__ void __launch_bounds__(1024) ling_kda_step(const float* y,
             av = fmaf(st[k], qs[i], av);
         }
         for (int off = 1; off < 8; off <<= 1) av += __shfl_xor_sync(0xffffffff, av, off);
-        if (snap) {
+        if (snap && t < nsnap) {
             float* sp = snap + ((size_t)t * nh + h) * dk * dk;
 #pragma unroll
             for (int k = 0; k < 16; k++) sp[j * dk + lane + 8 * k] = st[k];

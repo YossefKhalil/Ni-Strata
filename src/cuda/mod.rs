@@ -2513,7 +2513,7 @@ impl Backend for Gpu {
         let need = nt * nh * nsp * (vd + 2) * 4;
         if nsp > 1 && part.as_ref().is_none_or(|b| b.len() < need) { *part = Some(self.alloc(need)?); }
         let pa = if nsp > 1 { part.as_ref().unwrap().addr() } else { 0 };
-        let lc = LaunchConfig { grid_dim: (nt as u32, (nh / hb) as u32, nsp as u32), block_dim: (if tc { 256 } else { hb * 32 }, 1, 1), shared_mem_bytes: smem as u32 };
+        let lc = LaunchConfig { grid_dim: (nt as u32, (nh / hb) as u32, nsp as u32), block_dim: (if tc { 256 } else { (hb * 32) as u32 }, 1, 1), shared_mem_bytes: smem as u32 };
         if tc {
             launch!(self, "mla_attn_tc", lc, q, kc, idx, cnt, out, pa, nh as i32, hd as i32, vd as i32, ns as i32, nsp as i32, qp, qps as i32, qsc);
         } else {
@@ -2744,15 +2744,15 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    fn ling_kda_conv(&self, x: u64, state: u64, w: u64, y: u64, ch: usize, kw: usize, t: usize, snap: u64) -> anyhow::Result<()> {
+    fn ling_kda_conv(&self, x: u64, state: u64, w: u64, y: u64, ch: usize, kw: usize, t: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
         anyhow::ensure!(kw >= 2 && kw <= 8 && ch > 0, "ling_kda_conv: {ch} channels, {kw} taps");
-        launch!(self, "ling_kda_conv", cfg((ch.div_ceil(128) as u32, 1), 128, 0), x, state, w, y, ch as i32, kw as i32, t as i32, snap);
+        launch!(self, "ling_kda_conv", cfg((ch.div_ceil(128) as u32, 1), 128, 0), x, state, w, y, ch as i32, kw as i32, t as i32, snap, nsnap as i32);
         Ok(())
     }
 
-    fn ling_kda_step_rows(&self, y: u64, s: u64, beta: u64, g: u64, dt_bias: u64, a: u64, o: u64, nh: usize, dk: usize, lb: f32, scale: f32, snap: u64, t: usize, ch3: usize, di: usize, nv: usize) -> anyhow::Result<()> {
+    fn ling_kda_step_rows(&self, y: u64, s: u64, beta: u64, g: u64, dt_bias: u64, a: u64, o: u64, nh: usize, dk: usize, lb: f32, scale: f32, snap: u64, t: usize, ch3: usize, di: usize, nv: usize, nsnap: usize) -> anyhow::Result<()> {
         anyhow::ensure!(dk == 128 && nh > 0, "ling_kda_step_rows: head dim {dk} (the kernel takes 128)");
-        launch!(self, "ling_kda_step", cfg((nh as u32, 1), 1024, 0), y, s, beta, g, dt_bias, a, o, nh as i32, dk as i32, lb, scale, snap, t as i32, ch3 as i32, di as i32, nv as i32);
+        launch!(self, "ling_kda_step", cfg((nh as u32, 1), 1024, 0), y, s, beta, g, dt_bias, a, o, nh as i32, dk as i32, lb, scale, snap, t as i32, nsnap as i32, ch3 as i32, di as i32, nv as i32);
         Ok(())
     }
 
