@@ -839,6 +839,10 @@ pub trait Backend: Send {
     fn ling_moe_route(&self, _p: u64, _bias: u64, _n: usize, _k: usize, _extra_scale: f32, _table: u64, _ids: u64, _wts: u64, _slots: u64, _wh: u64, _h: u64, _mb: u64, _nh: usize, _h_off: usize, _step: u64, _t: usize, _pid: u64, _hid: u64, _hmin: i32, _ngroups: usize, _gused: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: Ling grouped routing is not implemented", self.name())
     }
+    /// Ling grouped route for prefill rows: ids/wts only (no mailbox, no cache lookup).
+    fn ling_router_topk(&self, _p: u64, _bias: u64, _n: usize, _k: usize, _extra_scale: f32, _ids: u64, _wts: u64, _t: usize, _ngroups: usize, _gused: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: Ling grouped routing is not implemented", self.name())
+    }
     /// KDA recurrent step (Ling): one token, `nh` heads of `dk` (key) by `dk` (value) state `s` at `[h][j][i]`.
     /// `y` is the conv output `[q|k|v]` of `3 * nh * dk` (q/k already L2-normalized, q unscaled), `beta`/`g` are
     /// the per-head and per-key-dim gate inputs (`g` before `dt_bias`), `a` the per-head scalars. Decay per key

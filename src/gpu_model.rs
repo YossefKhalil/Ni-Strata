@@ -5372,7 +5372,7 @@ impl<'a> GpuModel<'a> {
                         g.rms_norm(kvar, cw, kva_norm.ptr, kvar, cw, vlat, 1, eps)?;
                         g.ling_rope(qbr, kl, c.n_head, c.n_head, nope, c.n_rot, srow, c.rope_base)?;
                         g.ling_rope(kvar, cw, 1, 1, vlat, c.n_rot, srow, c.rope_base)?;
-                        g.ling_kvstore_cnt(kvar, kc[self.cur].addr(), srow, p("cnt"), r, cw)?;
+                        g.ling_kvstore_cnt(kvar, kc[self.cur].addr(), srow, p("cnt") + (4 * r) as u64, 0, cw)?;
                         for h in 0..c.n_head {
                             let mut w = kb.clone();
                             w.ptr += (h * kb_head) as u64;

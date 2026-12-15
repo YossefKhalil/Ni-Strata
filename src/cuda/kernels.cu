@@ -7455,11 +7455,13 @@ extern "C" __global__ void ling_rope(float* x, int stride, int per, int off, int
     v[1] = av * sn + bv * cs;
 }
 
-// f16 latent store at step[0], and cnt[row] = step[0] + 1 for `mla_attn`.
+// f16 latent store at step[0] + row, and cnt[row] = step[0] + row + 1 for `mla_attn` (decode passes the row's
+// own step pair with row 0; a prefill chunk passes the chunk's first position with row = token in chunk).
 extern "C" __global__ void ling_kvstore_cnt(const float* x, u16* kc, const int* step, int* cnt, int row, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) kc[(size_t)step[0] * n + i] = f2h(x[i]);
-    if (blockIdx.x == 0 && threadIdx.x == 0) cnt[row] = step[0] + 1;
+    int pos = step[0] + row;
+    if (i < n) kc[(size_t)pos * n + i] = f2h(x[i]);
+    if (blockIdx.x == 0 && threadIdx.x == 0) cnt[row] = pos + 1;
 }
 
 // Absorbed query finish: qc[h][0..512) *= scale; qc[h][512..576) = qb[h][128..192) * scale (576 = 512 + 64).
@@ -7545,6 +7547,14 @@ __device__ void ling_topk_warp(const float* p, const float* bias, int n, int k, 
     float scale = 1.0f / fmaxf(sum, 6.103515625e-5f);
     if (extra_scale != 0.0f) scale *= extra_scale;
     w = mine * scale;
+}
+
+extern "C" __global__ void ling_router_topk(const float* p, const float* bias, int n, int k, int ngroups, int gused,
+                                            float extra_scale, int* ids, float* wts) {
+    int row = blockIdx.x, lane = threadIdx.x & 31, id;
+    float weight;
+    ling_topk_warp(p + (size_t)row * n, bias, n, k, ngroups, gused, extra_scale, lane, id, weight);
+    if (lane < k) { ids[(size_t)row * k + lane] = id; wts[(size_t)row * k + lane] = weight; }
 }
 
 extern "C" __global__ void ling_moe_route(const float* p, int n, int k, float extra_scale, const int* table, int* ids,

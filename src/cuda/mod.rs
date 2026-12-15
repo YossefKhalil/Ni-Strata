@@ -893,7 +893,7 @@ impl Gpu {
         // Per family: the largest static usage, dynamic opt-in and carveout seen, logged once after the load.
         let mut smem: BTreeMap<&'static str, (usize, Option<usize>, Option<i32>)> = BTreeMap::new();
         let carveout_mode = carveout_mode();
-        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string(), "ling_moe_route".to_string(), "kda_step".to_string(), "ling_rope".to_string(), "ling_kvstore_cnt".to_string(), "ling_qscale".to_string(), "ling_gate_head".to_string()]) {
+        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string(), "ling_moe_route".to_string(), "ling_router_topk".to_string(), "kda_step".to_string(), "ling_rope".to_string(), "ling_kvstore_cnt".to_string(), "ling_qscale".to_string(), "ling_gate_head".to_string()]) {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
             let need = dyn_shmem_need(&n);
@@ -2696,6 +2696,12 @@ impl Backend for Gpu {
     fn ling_moe_route(&self, p: u64, bias: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, hid: u64, hmin: i32, ngroups: usize, gused: usize) -> anyhow::Result<()> {
         anyhow::ensure!(n <= 256 && k <= 32 && bias != 0 && ngroups >= 1 && ngroups <= 32 && gused <= ngroups, "Ling route: {n} experts in {ngroups} groups, top {k}");
         launch!(self, "ling_moe_route", cfg((1, 1), 256, 0), p, n as i32, k as i32, extra_scale, table, ids, wts, slots, wh, h, mb, nh as i32, h_off as i32, step, t as i32, pid, 1i32, hid, hmin, bias, ngroups as i32, gused as i32);
+        Ok(())
+    }
+
+    fn ling_router_topk(&self, p: u64, bias: u64, n: usize, k: usize, extra_scale: f32, ids: u64, wts: u64, t: usize, ngroups: usize, gused: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(n <= 256 && k <= 32 && bias != 0 && ngroups >= 1 && ngroups <= 32 && gused <= ngroups, "Ling router: {n} experts in {ngroups} groups, top {k}");
+        launch!(self, "ling_router_topk", cfg((t as u32, 1), 32, 0), p, bias, n as i32, k as i32, ngroups as i32, gused as i32, extra_scale, ids, wts);
         Ok(())
     }
 
