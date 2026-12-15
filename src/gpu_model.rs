@@ -1690,7 +1690,10 @@ impl<'a> GpuModel<'a> {
             // largest need is `verify_rows` queries over the full context.
             let (nh, hd, vd) = (c.n_head, c.mla_key_len, c.kv_lora_rank);
             let nt = gpu.verify_rows();
-            let (q, kc, cnt, out) = (gpu.zeros::<f32>(nt * nh * hd)?, gpu.zeros::<u16>(hd)?, gpu.zeros::<i32>(nt)?, gpu.zeros::<f32>(nt * nh * vd)?)?;
+            let q = gpu.zeros::<f32>(nt * nh * hd)?;
+            let kc = gpu.zeros::<u16>(hd)?;
+            let cnt = gpu.zeros::<i32>(nt)?;
+            let out = gpu.zeros::<f32>(nt * nh * vd)?;
             gpu.put(&vec![1i32; nt], &cnt, 0)?;
             gpu.mla_attn(q.addr(), kc.addr(), 0, cnt.addr(), out.addr(), nt, nh, hd, vd, 0, ctx, 0, 0, 1.0)?;
             gpu.sync()?;
