@@ -7412,6 +7412,176 @@ extern "C" __global__ void minicpm5_moe_route(const float* p, int n, int k, floa
     if (threadIdx.x == 0) *(volatile unsigned int*)mb = seq;
 }
 
+// ---- Ling-3.0-tiny (bailingmoe3) -------------------------------------------------
+// KDA recurrent step: block = one head, thread i = key dim i of dk (128). State s[h] is [j][i] (value-major).
+// Decay per key dim exp(lb * sigmoid((g + dt_bias) * a[h])); q (already L2-normalized) scaled by `scale`;
+// read-out after the rank-1 write. `snap` (null: none) also receives the state after the step.
+extern "C" __global__ void kda_step(const float* y, float* s, const float* beta, const float* g, const float* dtb,
+                                    const float* a, float* o, int nh, int dk, float lb, float scale, float* snap) {
+    int h = blockIdx.x, i = threadIdx.x;
+    __shared__ float qs[128], ks[128], vs[128], dec[128], sk[128], dl[128], op[128];
+    qs[i] = y[h * dk + i] * scale;
+    ks[i] = y[nh * dk + h * dk + i];
+    vs[i] = y[2 * nh * dk + h * dk + i];
+    dec[i] = expf(lb * sigmoid((g[h * dk + i] + dtb[h * dk + i]) * a[h]));
+    sk[i] = 0.0f;
+    op[i] = 0.0f;
+    __syncthreads();
+    float* sh = s + (size_t)h * dk * dk;
+    for (int j = 0; j < dk; j++) sh[j * dk + i] *= dec[i];
+    for (int j = 0; j < dk; j++) atomicAdd(&sk[j], sh[j * dk + i] * ks[i]);
+    __syncthreads();
+    dl[i] = (vs[i] - sk[i]) * sigmoid(beta[h]);
+    __syncthreads();
+    for (int j = 0; j < dk; j++) sh[j * dk + i] += ks[i] * dl[j];
+    if (snap) {
+        float* sp = snap + (size_t)h * dk * dk;
+        for (int j = 0; j < dk; j++) sp[j * dk + i] = sh[j * dk + i];
+    }
+    for (int j = 0; j < dk; j++) atomicAdd(&op[j], sh[j * dk + i] * qs[i]);
+    __syncthreads();
+    o[h * dk + i] = op[i];
+}
+
+// Adjacent-pair RoPE (Ling MLA): dims off..off+n_rot of each row, pairs (2p, 2p+1), block = n_rot/2 threads.
+extern "C" __global__ void ling_rope(float* x, int stride, int per, int off, int n_rot, const int* step, float base) {
+    int row = blockIdx.x, p = threadIdx.x;
+    int pos = step[0] + row / per;
+    double theta = (double)pos * pow((double)base, -2.0 * p / n_rot);
+    float sn = (float)sin(theta), cs = (float)cos(theta);
+    float* v = x + (size_t)row * stride + off + 2 * p;
+    float av = v[0], bv = v[1];
+    v[0] = av * cs - bv * sn;
+    v[1] = av * sn + bv * cs;
+}
+
+// f16 latent store at step[0], and cnt[row] = step[0] + 1 for `mla_attn`.
+extern "C" __global__ void ling_kvstore_cnt(const float* x, u16* kc, const int* step, int* cnt, int row, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) kc[(size_t)step[0] * n + i] = f2h(x[i]);
+    if (blockIdx.x == 0 && threadIdx.x == 0) cnt[row] = step[0] + 1;
+}
+
+// Absorbed query finish: qc[h][0..512) *= scale; qc[h][512..576) = qb[h][128..192) * scale (576 = 512 + 64).
+extern "C" __global__ void ling_qscale(float* qc, const float* qb, int nh, float scale) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= nh * 576) return;
+    int h = idx / 576, i = idx % 576;
+    qc[idx] = i < 512 ? qc[idx] * scale : qb[h * 192 + 128 + (i - 512)] * scale;
+}
+
+// Per-head sigmoid gate broadcast over the head dim.
+extern "C" __global__ void ling_gate_head(float* x, const float* gate, int nh, int hd) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < nh * hd) x[idx] *= sigmoid(gate[idx / hd]);
+}
+
+// Ling grouped selection: MiniCPM5's biased sigmoid ranking restricted to the `gused` best of `ngroups` groups
+// (score = sum of the group's two largest biased scores); weights stay the unbiased renormalized probs.
+__device__ void ling_topk_warp(const float* p, const float* bias, int n, int k, int ngroups, int gused,
+                               float extra_scale, int lane, int& id, float& w) {
+    __shared__ float sh_s[8][256], sh_p[8][256];
+    __shared__ unsigned int sh_m[8];
+    int warp = threadIdx.x >> 5;
+    for (int r = 0; r < TOPK_R; r++) {
+        int i = lane + 32 * r;
+        float prob = i < n ? 1.0f / (1.0f + expf(-p[i])) : 0.0f;
+        float score = i < n ? prob + bias[i] : -INFINITY;
+        if (i < n) { sh_s[warp][i] = score; sh_p[warp][i] = prob; }
+    }
+    __syncwarp();
+    if (lane == 0) {
+        int gs = n / ngroups;
+        unsigned int mask = 0;
+        for (int t = 0; t < gused; t++) {
+            int bg = -1;
+            float bv = -INFINITY;
+            for (int g = 0; g < ngroups; g++) {
+                if (mask >> g & 1u) continue;
+                float t1 = -INFINITY, t2 = -INFINITY;
+                for (int e = g * gs; e < (g + 1) * gs && e < n; e++) {
+                    float sv = sh_s[warp][e];
+                    if (sv > t1) { t2 = t1; t1 = sv; } else if (sv > t2) t2 = sv;
+                }
+                float sc = t1 == -INFINITY ? -INFINITY : (t2 == -INFINITY ? t1 : t1 + t2);
+                if (sc > bv) { bv = sc; bg = g; }
+            }
+            if (bg >= 0) mask |= 1u << bg;
+        }
+        sh_m[warp] = mask;
+    }
+    __syncwarp();
+    unsigned int mask = sh_m[warp];
+    int gs = n / ngroups;
+    float prob[TOPK_R], score[TOPK_R];
+    for (int r = 0; r < TOPK_R; r++) {
+        int i = lane + 32 * r;
+        prob[r] = i < n ? sh_p[warp][i] : 0.0f;
+        score[r] = i < n && (mask >> (i / gs) & 1u) ? sh_s[warp][i] : -INFINITY;
+    }
+    unsigned taken = 0;
+    float sum = 0.0f, mine = 0.0f;
+    id = 0;
+    for (int j = 0; j < k; j++) {
+        unsigned bk = 0, bi = 0xffffffffu;
+        for (int r = 0; r < TOPK_R; r++) {
+            unsigned i = lane + 32 * r;
+            unsigned key = ink_f2key(score[r]);
+            if (i < n && !(taken >> r & 1) && key > bk) { bk = key; bi = i; }
+        }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+        unsigned mk = warp_max_u(bk);
+        bi = warp_min_u(bk == mk ? bi : 0xffffffffu);
+#else
+        unsigned mk = __reduce_max_sync(0xffffffff, bk);
+        bi = __reduce_min_sync(0xffffffff, bk == mk ? bi : 0xffffffffu);
+#endif
+        float selected = 0.0f;
+        if ((bi & 31) == lane) { taken |= 1u << (bi >> 5); selected = prob[bi >> 5]; }
+        selected = __shfl_sync(0xffffffff, selected, bi & 31);
+        if (lane == j) { id = bi; mine = selected; }
+        sum += selected;
+    }
+    float scale = 1.0f / fmaxf(sum, 6.103515625e-5f);
+    if (extra_scale != 0.0f) scale *= extra_scale;
+    w = mine * scale;
+}
+
+extern "C" __global__ void ling_moe_route(const float* p, int n, int k, float extra_scale, const int* table, int* ids,
+                                          float* wts, int* slots, float* wh, const float* h, unsigned int* mb, int nh,
+                                          int h_off, const int* step, int T, int* pid, int sigmoid, int* hid, int hmin,
+                                          const float* bias, int ngroups, int gused) {
+    __shared__ int miss;
+    int lane = threadIdx.x & 31, kt = k * T;
+    unsigned int seq = step[1];
+    if (threadIdx.x == 0) miss = 0;
+    __syncthreads();
+    for (int t = threadIdx.x >> 5; t < T; t += blockDim.x >> 5) {
+        int id;
+        float w;
+        ling_topk_warp(p + (size_t)t * n, bias, n, k, ngroups, gused, extra_scale, lane, id, w);
+        int s = lane < k ? table[id] : 0;
+        unsigned missed = __ballot_sync(0xffffffffu, lane < k && s < 0);
+        int host = hid && hmin > 0 && __popc(missed) >= hmin ? 31 - __clz(missed) : -1;
+        if (lane < k) {
+            int o = t * k + lane;
+            ids[o] = id; wts[o] = w; slots[o] = s; wh[o] = s >= 0 || lane == host ? w : 0.0f;
+            if (hid) hid[o] = lane == host ? id : -1;
+            if (mb) { mb[32 + o] = id; mb[32 + kt + o] = __float_as_uint(w); mb[32 + 2 * kt + o] = lane == host ? -2 : s; }
+            if (pid && t == T - 1) pid[lane] = id;
+            if (s < 0) miss = 1;
+        }
+    }
+    __syncthreads();
+    if (!mb) return;
+    if (threadIdx.x == 0) mb[1] = T;
+    if (!miss) { if (threadIdx.x == 0) ((volatile unsigned int*)mb)[2] = seq; return; }
+    for (int i = threadIdx.x; i < nh * T; i += blockDim.x) mb[h_off + i] = __float_as_uint(h[i]);
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) *(volatile unsigned int*)mb = seq;
+}
+
 // Hint into L2 the cached expert of each of the `k` experts `ids` (the previous token's routing of a layer), whole
 // slot lines: the next layer's GEMVs may then find their rows in L2. `table[e] < 0` (expert on the CPU) is skipped.
 // One block per expert (grid.y) and line range (grid.x). STRATA_MOE_PREFETCH=1 only; a hint, never a correctness

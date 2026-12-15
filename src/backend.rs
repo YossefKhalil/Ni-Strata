@@ -834,6 +834,37 @@ pub trait Backend: Send {
     fn sigmoid_mul(&self, _x: u64, _gate: u64, _n: usize) -> anyhow::Result<()> {
         anyhow::bail!("{}: MiniCPM5 attention gate is not implemented", self.name())
     }
+    /// Ling grouped route: like `minicpm5_moe_route`, but selection is restricted to the `gused` best of `ngroups`
+    /// expert groups (group score = sum of its two largest selection scores).
+    fn ling_moe_route(&self, _p: u64, _bias: u64, _n: usize, _k: usize, _extra_scale: f32, _table: u64, _ids: u64, _wts: u64, _slots: u64, _wh: u64, _h: u64, _mb: u64, _nh: usize, _h_off: usize, _step: u64, _t: usize, _pid: u64, _hid: u64, _hmin: i32, _ngroups: usize, _gused: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: Ling grouped routing is not implemented", self.name())
+    }
+    /// KDA recurrent step (Ling): one token, `nh` heads of `dk` (key) by `dk` (value) state `s` at `[h][j][i]`.
+    /// `y` is the conv output `[q|k|v]` of `3 * nh * dk` (q/k already L2-normalized, q unscaled), `beta`/`g` are
+    /// the per-head and per-key-dim gate inputs (`g` before `dt_bias`), `a` the per-head scalars. Decay per key
+    /// dim: `exp(lb * sigmoid((g + dt_bias) * a[h]))`. `snap` (0 = none) also writes the state after the step
+    /// there. `scale` multiplies q.
+    fn kda_step(&self, _y: u64, _s: u64, _beta: u64, _g: u64, _dt_bias: u64, _a: u64, _o: u64, _nh: usize, _dk: usize, _lb: f32, _scale: f32, _snap: u64) -> anyhow::Result<()> {
+        anyhow::bail!("{}: KDA step is not implemented", self.name())
+    }
+    /// Adjacent-pair RoPE (Ling MLA): dims `off .. off + n_rot` of each of `rows` rows (`stride` floats apart,
+    /// `per` rows a token) turn by `step[0] + row / per`, pairs `(2p, 2p + 1)` at `base^(-2p / n_rot)`.
+    fn ling_rope(&self, _x: u64, _stride: usize, _rows: usize, _per: usize, _off: usize, _n_rot: usize, _step: u64, _base: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: adjacent-pair RoPE is not implemented", self.name())
+    }
+    /// Store the f32 row `x` (`n` values) as f16 at position `step[0]` of `kc`, and write `step[0] + 1` to
+    /// `cnt[row]` (the key count `mla_attn` reads for that query).
+    fn ling_kvstore_cnt(&self, _x: u64, _kc: u64, _step: u64, _cnt: u64, _row: usize, _n: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: MLA latent KV store is not implemented", self.name())
+    }
+    /// Absorbed-MLA query finish in place: `qc[h][0..512) *= scale` and `qc[h][512..576) = qb[h][128..192) * scale`.
+    fn ling_qscale(&self, _qc: u64, _qb: u64, _nh: usize, _scale: f32) -> anyhow::Result<()> {
+        anyhow::bail!("{}: MLA query scale is not implemented", self.name())
+    }
+    /// `x[h * hd + i] *= sigmoid(gate[h])` (Ling's per-head MLA output gate).
+    fn ling_gate_head(&self, _x: u64, _gate: u64, _nh: usize, _hd: usize) -> anyhow::Result<()> {
+        anyhow::bail!("{}: MLA head gate is not implemented", self.name())
+    }
     /// Decode routing: `router_topk`, the expert cache lookup (slots[j] = table[ids[j]], -1 = not resident; wh[j] =
     /// wts[j] on a hit, else 0), then the routing and (on a miss) `h` (rows of nh) written to the layer mailbox at
     /// `mb` and its request flag raised. `mb` = 0 skips every mailbox store where `moe_mailbox_optional` holds. `pid`

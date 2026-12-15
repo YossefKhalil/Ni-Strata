@@ -259,6 +259,8 @@ impl GpuModel<'_> {
     /// make another slot current, and the prompt's slot is made current again after it).
     pub fn prefill_with(&mut self, tokens: &[u32], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
         let short = |s: &mut Self| { let r = s.step_all(tokens); crate::term::prefilled(tokens.len()); r };
+        // Ling has no chunked-GEMM prefill yet: every prompt takes the per-token decode step.
+        if self.m.cfg.arch == "bailingmoe3" { return short(self); }
         if self.pf_missing() {
             if let Some((min, _)) = self.pf_chunk_bounds() {
                 if let Err(e) = self.pf_set(min) { crate::say!("prefill buffer: {e:#}; the prompt goes through the decode step"); }
@@ -1125,6 +1127,9 @@ impl GpuModel<'_> {
                     g.gemm_dense(o, t, rot(at(l.d), nh * hd, 0, t)?, nh * hd, mx, ne, mact)?;
                     pp.mark(&**g, pf_prof::ATTN)?;
                 }
+                Mixer::Kda { .. } | Mixer::Mla { .. } => {
+                    anyhow::bail!("bailingmoe3 chunked prefill is not implemented (prompts take the decode step)");
+                }
             }
             probe(&mut tr, "| mixer", &pf.slab, x, d, t)?;
             if let Some((_, mhc_a, mhc_f)) = &ly.mhc {
@@ -1621,7 +1626,7 @@ impl GpuModel<'_> {
                 g.put(&pos.iter().flat_map(|&p| [p as i32, 0]).collect::<Vec<_>>(), &bt.step, 0)?;
                 let mut table = vec![0u64; q.layers.len() * 2 * bt.rows];
                 for (i, ly) in q.layers.iter().enumerate() {
-                    let (a, b) = match &ly.mixer { Mixer::Attn { kc, vc, .. } => (kc, vc), Mixer::Delta { conv, s, .. } => (conv, s) };
+                    let (a, b) = match &ly.mixer { Mixer::Attn { kc, vc, .. } => (kc, vc), Mixer::Delta { conv, s, .. } => (conv, s), Mixer::Kda { conv, s, .. } => (conv, s), Mixer::Mla { kc, .. } => (kc, kc) };
                     for (r, &(sl, ..)) in rows.iter().enumerate() { table[(i * bt.rows + r) * 2..][..2].copy_from_slice(&[a[sl].addr(), b[sl].addr()]); }
                 }
                 g.put(&table, &bt.kvt, 0)?;

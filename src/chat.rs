@@ -260,6 +260,10 @@ pub enum Template {
     // ponytail: tool results print in message order; the template re-sorts them by tool_call_id (Msg keeps no ids).
     // Clients send results in call order, so add ids to Msg only if one does not.
     Qwen4 { effort: Option<&'static str> },
+    /// Ling-3.0 (bailingmoe3): `<role>SYSTEM|HUMAN|ASSISTANT|OBSERVATION</role>` turns ending `<|role_end|>`, a
+    /// `detailed thinking on|off` line in the system turn, think blocks always preserved, and
+    /// `<tool_call>{name}<arg_key>..</arg_key><arg_value>..</arg_value></tool_call>` calls.
+    Ling,
 }
 
 const XML_RULES: &str = "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>";
@@ -337,6 +341,59 @@ fn render_ds(msgs: &[Msg], tools: &[Json], think: bool, preserve: bool, generate
             s += "<｜Assistant｜>";
             s += if think && (keep_all || i as i64 >= last_user) { "<think>" } else { "</think>" };
         }
+    }
+    s
+}
+
+/// Ling-3.0's chat template (the GGUF's `tokenizer.chat_template`, `bailing_v3`): see `Template::Ling`.
+fn render_ling(msgs: &[Msg], tools: &[Json], think: bool, generate: bool) -> String {
+    let opt = if think { "on" } else { "off" };
+    let has_opt = |c: &str| c.contains("detailed thinking on") || c.contains("detailed thinking off");
+    let mut s = String::from("<role>SYSTEM</role>");
+    let first_sys = msgs.first().filter(|m| m.role == "system");
+    if !tools.is_empty() {
+        if let Some(m) = first_sys { s += &m.content; s += "\n"; }
+        s += "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>";
+        for t in tools { s += "\n"; s += &t.dump(); }
+        s += "\n</tools>\n\nIf none of the functions can be used, point it out. If the given question lacks the parameters required by the function, also point it out.\nIf you need to use a function, for each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n<arg_key>{arg-key-2}</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\n";
+        if first_sys.is_some_and(|m| has_opt(&m.content)) { s += "<|role_end|>"; }
+        else { s += &format!("detailed thinking {opt}<|role_end|>"); }
+    } else if let Some(m) = first_sys {
+        if has_opt(&m.content) { s += &m.content; s += "<|role_end|>"; }
+        else { s += &m.content; s += "\n"; s += &format!("detailed thinking {opt}<|role_end|>"); }
+    } else {
+        s += &format!("detailed thinking {opt}<|role_end|>");
+    }
+    for (i, m) in msgs.iter().enumerate().skip(usize::from(first_sys.is_some())) {
+        match m.role.as_str() {
+            "user" => s += &format!("<role>HUMAN</role>{}<|role_end|>", m.content),
+            "system" => s += &format!("<role>SYSTEM</role>{}<|role_end|>", m.content),
+            "assistant" => {
+                let (r, c) = split_think(m, &m.content);
+                if r.is_empty() { s += &format!("<role>ASSISTANT</role>\n{c}"); }
+                else { s += &format!("<role>ASSISTANT</role>\n<think>{}</think>{}", r.trim_matches('\n'), c); }
+                for call in &m.calls {
+                    s += &format!("\n<tool_call>{}", call.name);
+                    if let Json::Obj(o) = &call.args {
+                        for (k, v) in o {
+                            s += &format!("<arg_key>{k}</arg_key>\n<arg_value>{}</arg_value>", v.as_str().map_or_else(|| v.dump(), String::from));
+                        }
+                    }
+                    s += "\n</tool_call>";
+                }
+                s += "<|role_end|>";
+            }
+            "tool" => {
+                if i == 0 || msgs[i - 1].role != "tool" { s += "<role>OBSERVATION</role>"; }
+                s += &format!("\n<tool_response>\n{}\n</tool_response>", m.content);
+                if i + 1 == msgs.len() || msgs[i + 1].role != "tool" { s += "<|role_end|>"; }
+            }
+            _ => {}
+        }
+    }
+    if generate {
+        s += "<role>ASSISTANT</role>";
+        s += if think { "\n<think>" } else { "\n<think></think>" };
     }
     s
 }
@@ -710,6 +767,7 @@ impl Template {
             Some(s) if s.contains("<tool_sep>") && s.contains("Tool usage guidelines:") && s.contains("<function name=") => Template::MiniCpm5,
             Some(s) if s.contains("｜DSML｜") => Template::Ds,
             Some(s) if s.contains("<|observation|>") && s.contains("<|begin_of_text|>") => Template::Flint,
+            Some(s) if s.contains("<|role_end|>") && s.contains("<role>") => Template::Ling,
             Some(s) if !s.contains("<function=") && s.contains(TAG) => Template::Json { reasoning: s.contains("reasoning_content"), hybrid: s.contains("enable_thinking") },
             _ => Template::Xml,
         }
@@ -733,6 +791,7 @@ impl Template {
             Template::Flint => s += &render_flint(msgs, tools, generate),
             Template::Ds => s += &render_ds(msgs, tools, think, preserve, generate),
             Template::Qwen4 { effort } => s += &render_qwen4(msgs, tools, effort, think, preserve, generate),
+            Template::Ling => s += &render_ling(msgs, tools, think, generate),
             Template::Xml => {
                 // Every leading system message goes into the one system block (SillyTavern sends a card as many).
                 let n_sys = msgs.iter().take_while(|m| m.role == "system").count();

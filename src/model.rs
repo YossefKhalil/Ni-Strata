@@ -110,7 +110,12 @@ impl State {
                     conv: vec![0.0; (c.ssm_conv - 1) * channels],
                     s: vec![0.0; c.ssm_dt_rank * c.ssm_dv() * c.ssm_d_state],
                 },
-                LayerKind::Attn => LayerState::Attn { k: Vec::new(), v: Vec::new(), ik: Vec::new() },
+                LayerKind::Attn | LayerKind::Mla => LayerState::Attn { k: Vec::new(), v: Vec::new(), ik: Vec::new() },
+                // The CPU reference forward has no Ling layers yet; the state shape only sizes the buffers.
+                LayerKind::Kda => LayerState::Recurrent {
+                    conv: vec![0.0; (c.ssm_conv - 1) * 3 * c.ssm_d_inner],
+                    s: vec![0.0; c.n_head * c.ssm_d_state * c.ssm_d_state],
+                },
             })
             .collect();
         let ple = if c.n_embd_ple > 0 { PLE_HIST * c.hc_n * c.n_embd } else { 0 };

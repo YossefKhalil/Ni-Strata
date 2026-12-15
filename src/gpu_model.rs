@@ -146,6 +146,14 @@ enum Mixer {
     },
     /// `kc`, `vc`: the KV cache per slot.
     Attn { q: GpuTensor, k: GpuTensor, v: GpuTensor, qn: Option<GpuTensor>, kn: Option<GpuTensor>, gate: Option<GpuTensor>, o: GpuTensor, kc: Vec<Buf>, vc: Vec<Buf>, qsa: Option<Qsa>, sink: Option<GpuTensor> },
+    /// Ling KDA: separate q/k/v projections, per-plane depthwise convs fused into one `[channel][tap]` weight
+    /// (`conv_w`), the decay-gate (`fa`, `dt_bias`, `a`) and output-gate (`ga`) projections. `conv`/`s` are the
+    /// per-slot conv and recurrent states; `snap` holds per-verify-position copies of both for rollback.
+    Kda { q: GpuTensor, k: GpuTensor, v: GpuTensor, fa: GpuTensor, ga: GpuTensor, beta: GpuTensor, dt_bias: GpuTensor, a: GpuTensor, conv_w: GpuTensor, norm: GpuTensor, out: GpuTensor, conv: Vec<Buf>, s: Vec<Buf>, snap: Option<(Buf, Buf)> },
+    /// Ling absorbed MLA: Q-LoRA (`qa`/`qa_norm`/`qb`), the shared latent KV projection (`kva`/`kva_norm`), the
+    /// per-head absorbed up-projections (`kb` 3-D, `vb` 3-D), the per-head sigmoid `gate`, and the f16 latent
+    /// cache (`kc`, one 576-wide row a position) per slot.
+    Mla { qa: GpuTensor, qa_norm: GpuTensor, qb: GpuTensor, kva: GpuTensor, kva_norm: GpuTensor, kb: GpuTensor, vb: GpuTensor, gate: GpuTensor, o: GpuTensor, kc: Vec<Buf> },
 }
 
 /// QSA indexer of an attention layer (qwen4exp, see `Model::qsa`): projections and norms, the pooled keys (128 floats
@@ -222,6 +230,8 @@ fn dense_ranges(l: &Layer, mut cap: usize) -> Vec<(u64, usize)> {
     match &l.mixer {
         Mixer::Delta { qkv, gate, beta, alpha, out, .. } => ts.extend([qkv, gate, beta, alpha, out]),
         Mixer::Attn { q, k, v, gate, o, .. } => { ts.extend([q, k, v]); ts.extend(gate.as_ref()); ts.push(o); }
+        Mixer::Kda { q, k, v, fa, ga, out, .. } => ts.extend([q, k, v, fa, ga, out]),
+        Mixer::Mla { qa, kva, qb, gate, o, .. } => ts.extend([qa, kva, qb, gate, o]),
     }
     let mut v = Vec::new();
     for t in ts.into_iter().take(DENSE_PF_MAX) {
@@ -246,7 +256,11 @@ fn alloc_saved(g: &dyn Backend, layers: &[Layer], host: bool) -> anyhow::Result<
 
 /// The lengths of the buffers `alloc_saved` makes: a pair for each recurrent layer.
 fn saved_lens(layers: &[Layer]) -> impl Iterator<Item = (usize, usize)> + '_ {
-    layers.iter().filter_map(|l| match &l.mixer { Mixer::Delta { conv, s, .. } => Some((conv[0].len(), s[0].len())), _ => None })
+    layers.iter().filter_map(|l| match &l.mixer {
+        Mixer::Delta { conv, s, .. } => Some((conv[0].len(), s[0].len())),
+        Mixer::Kda { conv, s, .. } => Some((conv[0].len(), s[0].len())),
+        _ => None,
+    })
 }
 
 /// A saved conversation state in host memory: its tokens, the PLE tokens before it, the `slot` buffers and the KV
@@ -1126,6 +1140,9 @@ impl<'a> GpuModel<'a> {
             ensure!(gpu.name() == "cuda", "MiniCPM5 GPU execution currently requires CUDA");
             ensure!(k == 0 || m.cfg.dflash.is_some(), "MiniCPM5 speculation currently supports only the DFlash draft model; MTP (--mtp without --draft-model) is not implemented");
         }
+        if m.cfg.arch == "bailingmoe3" {
+            ensure!(gpu.name() == "cuda", "Ling (bailingmoe3) GPU execution currently requires CUDA");
+        }
         let last = range.end == m.cfg.n_layer;
         // Every allocation on this device keeps the margin free, the K/V growth and scratch after the load included.
         // A margin larger than the card asks for no resident experts (the tests pass `usize::MAX / 2` for it); as a floor
@@ -1213,7 +1230,12 @@ impl<'a> GpuModel<'a> {
         // ponytail: Vulkan keeps each slot's saved state in VRAM too (no `host_buf`), not counted here.
         let ns = if ns > 1 {
             let lay = &c.layers[range.clone()];
-            let per = |kv0: usize| lay.iter().map(|&k| if k == LayerKind::Delta { 4 * ((c.ssm_conv - 1) * channels + nv * c.ssm_dv() * dk) } else { 2 * (gpu.kv_words(kv0 * kv, c.head_dim) + gpu.kv_words_v(kv0 * kv, c.head_dim)) }).sum::<usize>();
+            let per = |kv0: usize| lay.iter().map(|&k| match k {
+                LayerKind::Delta => 4 * ((c.ssm_conv - 1) * channels + nv * c.ssm_dv() * dk),
+                LayerKind::Kda => 4 * ((c.ssm_conv - 1) * 3 * c.ssm_d_inner + c.n_head * dk * dk),
+                LayerKind::Mla => 2 * kv0 * c.mla_key_len,
+                LayerKind::Attn => 2 * (gpu.kv_words(kv0 * kv, c.head_dim) + gpu.kv_words_v(kv0 * kv, c.head_dim)),
+            }).sum::<usize>();
             let w = part_weight_bytes(m, range.clone(), last);
             let room = free0.saturating_sub(w + vram_margin + (1 << 29)) / if c.is_moe() { 2 } else { 1 };
             // Short of VRAM for every slot (a BF16 4B on 12 GB): start at KV_MIN positions, which holds a short chat.
@@ -1236,7 +1258,8 @@ impl<'a> GpuModel<'a> {
             0
         };
         let load_layer = |il: usize, kind: LayerKind| -> anyhow::Result<Layer> {
-            let mixer = if kind == LayerKind::Delta {
+            let mixer = match kind {
+            LayerKind::Delta => {
                 Mixer::Delta {
                     qkv: lt(il, "attn_qkv.weight")?, gate: lt(il, "attn_gate.weight")?, beta: lt(il, "ssm_beta.weight")?,
                     alpha: lt(il, "ssm_alpha.weight")?, dt_bias: lt(il, "ssm_dt.bias")?, a: lt(il, "ssm_a")?,
@@ -1254,7 +1277,42 @@ impl<'a> GpuModel<'a> {
                         ))
                     } else { None },
                 }
-            } else {
+            }
+            LayerKind::Kda => {
+                // One fused conv weight [channel][tap] over the [q|k|v] channels, as `conv_silu` reads it.
+                let conv_w = {
+                    let cb = gpu.zeros::<f32>(3 * c.ssm_d_inner * c.ssm_conv)?;
+                    for (plane, nm) in ["ssm_conv1d_q.weight", "ssm_conv1d_k.weight", "ssm_conv1d_v.weight"].iter().enumerate() {
+                        let f = m.w.layer(il, nm)?.to_f32();
+                        anyhow::ensure!(f.len() == c.ssm_d_inner * c.ssm_conv, "Ling conv {nm}: {} values, expected {}", f.len(), c.ssm_d_inner * c.ssm_conv);
+                        gpu.put(&f, &cb, plane * c.ssm_d_inner * c.ssm_conv)?;
+                    }
+                    GpuTensor::new(GgmlType::F32, 3 * c.ssm_d_inner, c.ssm_conv, cb)
+                };
+                Mixer::Kda {
+                    q: lt(il, "attn_q.weight")?, k: lt(il, "attn_k.weight")?, v: lt(il, "attn_v.weight")?,
+                    fa: lt(il, "ssm_f_a.weight")?, ga: lt(il, "ssm_g_a.weight")?, beta: lt(il, "ssm_beta.weight")?,
+                    dt_bias: lt(il, "ssm_dt.bias")?, a: lt(il, "ssm_a")?,
+                    conv_w, norm: lt(il, "ssm_norm.weight")?, out: lt(il, "attn_output.weight")?,
+                    conv: (0..ns).map(|_| gpu.zeros::<f32>((c.ssm_conv - 1) * 3 * c.ssm_d_inner)).collect::<anyhow::Result<_>>()?,
+                    s: (0..ns).map(|_| gpu.zeros::<f32>(c.n_head * c.ssm_d_state * c.ssm_d_state)).collect::<anyhow::Result<_>>()?,
+                    snap: if nsnap > 0 {
+                        Some((
+                            gpu.zeros::<f32>(nsnap * (c.ssm_conv - 1) * 3 * c.ssm_d_inner)?,
+                            gpu.zeros::<f32>(nsnap * c.n_head * c.ssm_d_state * c.ssm_d_state)?,
+                        ))
+                    } else { None },
+                }
+            }
+            LayerKind::Mla => Mixer::Mla {
+                qa: lt(il, "attn_q_a.weight")?, qa_norm: lt(il, "attn_q_a_norm.weight")?,
+                qb: lt(il, "attn_q_b.weight")?, kva: lt(il, "attn_kv_a_mqa.weight")?,
+                kva_norm: lt(il, "attn_kv_a_norm.weight")?, kb: lt(il, "attn_k_b.weight")?,
+                vb: lt(il, "attn_v_b.weight")?, gate: lt(il, "attn_gate.weight")?,
+                o: lt(il, "attn_output.weight")?,
+                kc: (0..ns).map(|_| gpu.zeros::<u16>(ctx * c.mla_key_len)).collect::<anyhow::Result<_>>()?,
+            },
+            LayerKind::Attn => {
                 let qsa_layer = qsa_on && il < c.n_layer && m.w.layer(il, "indexer.k_proj.weight").is_ok();
                 // The MTP head's layer keeps its cache in VRAM (see `mtp_forward`): its verify rows decode on the GPU.
                 let head = il >= c.n_layer;
@@ -1280,7 +1338,9 @@ impl<'a> GpuModel<'a> {
                         })
                     } else { None },
                 }
-            };
+            }
+            }
+        };
             let ffn = if c.is_moe_layer(il) {
                 let shared = if m.w.layer(il, "ffn_up_shexp.weight").is_ok() {
                     Some(Shared {
@@ -1288,7 +1348,7 @@ impl<'a> GpuModel<'a> {
                         up: lt(il, "ffn_up_shexp.weight")?, down: lt(il, "ffn_down_shexp.weight")?,
                     })
                 } else { None };
-                Ffn::Moe { router: lt(il, "ffn_gate_inp.weight")?, shared, bias: if c.arch == "minicpm5_moe" { Some(lt(il, "exp_probs_b.bias")?) } else { None } }
+                Ffn::Moe { router: lt(il, "ffn_gate_inp.weight")?, shared, bias: if c.arch == "minicpm5_moe" || c.arch == "bailingmoe3" { Some(lt(il, "exp_probs_b.bias")?) } else { None } }
             } else {
                 Ffn::Dense { gate: lt(il, "ffn_gate.weight")?, up: lt(il, "ffn_up.weight")?, down: lt(il, "ffn_down.weight")? }
             };
@@ -1575,6 +1635,13 @@ impl<'a> GpuModel<'a> {
             ("oq", c.ssm_d_inner * 9 / 32),
         ];
         if qsa_on { sizes.extend([("ik", QSA_D), ("iq", QSA_H * QSA_D), ("iqn", QSA_H * QSA_D)]); }
+        if c.arch == "bailingmoe3" {
+            // Ling scratch: Q-LoRA row, latent KV row, expanded/absorbed queries, the latent attention output,
+            // the KDA decay-gate input, and the per-row MLA key counts (`mla_attn`'s `cnt`, TMAX i32).
+            sizes.extend([("qr", c.q_lora_rank), ("kva", c.mla_key_len), ("qb", c.n_head * c.mla_key_len),
+                          ("qc", c.n_head * c.mla_key_len), ("att512", c.n_head * c.kv_lora_rank),
+                          ("fa", c.ssm_d_inner), ("cnt", 1)]);
+        }
         if c.hc_n > 0 {
             let d = c.hc_n * c.n_embd;
             sizes.extend([("xn", d), ("xnq", d * 9 / 32), ("lo", c.hc_rank), ("hg", d), ("inj", c.hc_n), ("mo", c.n_embd),
@@ -1619,6 +1686,16 @@ impl<'a> GpuModel<'a> {
             None => None,
         };
         let mut bufs = sizes.into_iter().map(|(name, n)| Ok((name, gpu.zeros::<f32>(TMAX * n)?))).collect::<anyhow::Result<HashMap<_, _>>>()?;
+        if c.arch == "bailingmoe3" {
+            // Grow `mla_attn`'s split-partial buffer now, outside any graph capture: it is grow-only, and the
+            // largest need is `verify_rows` queries over the full context.
+            let (nh, hd, vd) = (c.n_head, c.mla_key_len, c.kv_lora_rank);
+            let nt = gpu.verify_rows();
+            let (q, kc, cnt, out) = (gpu.zeros::<f32>(nt * nh * hd)?, gpu.zeros::<u16>(hd)?, gpu.zeros::<i32>(nt)?, gpu.zeros::<f32>(nt * nh * vd)?)?;
+            gpu.put(&vec![1i32; nt], &cnt, 0)?;
+            gpu.mla_attn(q.addr(), kc.addr(), 0, cnt.addr(), out.addr(), nt, nh, hd, vd, 0, ctx, 0, 0, 1.0)?;
+            gpu.sync()?;
+        }
         // The value-head order the ssm_out of a dense rotated file reads (`config::Hadamard::ssm_out_perm`).
         if let Some(perm) = c.hadamard.as_ref().filter(|r| r.dense).and_then(|r| r.ssm_out_perm(c.ssm_d_inner, c.ssm_n_group, c.ssm_dt_rank)) {
             let b = gpu.zeros::<u32>(perm.len())?;
@@ -1996,8 +2073,10 @@ impl<'a> GpuModel<'a> {
         for l in self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer)) {
             match &l.mixer {
                 Mixer::Delta { conv, s, .. } => { self.gpu.memset(&conv[self.cur])?; self.gpu.memset(&s[self.cur])?; }
+                Mixer::Kda { conv, s, .. } => { self.gpu.memset(&conv[self.cur])?; self.gpu.memset(&s[self.cur])?; }
                 Mixer::Attn { kc, vc, .. } if !shrink => { self.gpu.memset(&kc[self.cur])?; self.gpu.memset(&vc[self.cur])?; }
                 Mixer::Attn { .. } => {}
+                Mixer::Mla { kc, .. } => { self.gpu.memset(&kc[self.cur])?; }
             }
         }
         self.pos = 0;
@@ -3068,7 +3147,7 @@ impl<'a> GpuModel<'a> {
         if self.saved.is_empty() { self.saved = alloc_saved(&**g, &self.layers, self.seqs.len() > 1)?; }
         let mut it = self.saved.iter();
         for l in &self.layers {
-            if let Mixer::Delta { conv, s, .. } = &l.mixer {
+            if let Mixer::Delta { conv, s, .. } | Mixer::Kda { conv, s, .. } = &l.mixer {
                 let (conv, s) = (&conv[self.cur], &s[self.cur]);
                 let (bc, bs) = it.next().unwrap();
                 g.dtod(conv, 0, bc, 0, conv.len())?;
@@ -3234,6 +3313,7 @@ impl<'a> GpuModel<'a> {
         self.layers.iter().map(|l| (l, rows)).chain(self.mtp.as_ref().map(|h| (&h.layer, rows)))
             .flat_map(|(l, n)| match &l.mixer {
                 Mixer::Attn { kc, vc, qsa, .. } => [(&kc[self.cur], n), (&vc[self.cur], n)].into_iter().chain(qsa.as_ref().map(|a| (&a.pool[self.cur], ctx))).collect(),
+                Mixer::Mla { kc, .. } => vec![(&kc[self.cur], ctx)],
                 _ => vec![],
             })
             .chain(self.dflash.iter().flat_map(|df| df.layers.iter().flat_map(|dl| [(&dl.kc[self.cur], ctx), (&dl.vc[self.cur], ctx)])))
@@ -3618,7 +3698,7 @@ impl<'a> GpuModel<'a> {
     /// Whether the model has recurrent layers, on this part or not: every part, and an `rpc-worker`, then takes
     /// the same rollback path.
     fn has_delta(&self) -> bool {
-        self.m.cfg.layers.contains(&LayerKind::Delta)
+        self.m.cfg.layers.contains(&LayerKind::Delta) || self.m.cfg.layers.contains(&LayerKind::Kda)
     }
 
     /// Keep only the first `keep` tokens of the last `verify`, which started at position `start` (1 <= keep <= `k`):
@@ -3645,7 +3725,7 @@ impl<'a> GpuModel<'a> {
         }
         let nsnap = self.nsnap;
         if !(1..=nsnap).contains(&keep) || start + keep > self.pos { bail!("rollback: keep {keep} of verify at {start}"); }
-        if self.layers.iter().any(|l| matches!(l.mixer, Mixer::Delta { .. })) {
+        if self.layers.iter().any(|l| matches!(l.mixer, Mixer::Delta { .. } | Mixer::Kda { .. })) {
             let g = &self.gpu;
             let stride = g.delta_snap_stride().max(1);
             let c = &self.m.cfg;
@@ -3664,6 +3744,14 @@ impl<'a> GpuModel<'a> {
                             let (nc, ns) = (conv.len(), s.len());
                             g.dtod(sc, (keep - 1) * nc, conv, 0, nc)?;
                             g.dtod(ss, cp_slot * ns, s, 0, ns)?;
+                        }
+                        if let Mixer::Kda { conv, s, snap: Some((sc, ss)), .. } = &l.mixer {
+                            // KDA snapshots are per verify position (both conv and state): slot `keep - 1` is
+                            // the state after the kept tokens, no strided replay.
+                            let (conv, s) = (&conv[self.cur], &s[self.cur]);
+                            let (nc, ns) = (conv.len(), s.len());
+                            g.dtod(sc, (keep - 1) * nc, conv, 0, nc)?;
+                            g.dtod(ss, (keep - 1) * ns, s, 0, ns)?;
                         }
                     }
                     Ok(())
@@ -3731,7 +3819,7 @@ impl<'a> GpuModel<'a> {
         let g = &self.gpu;
         let mut it = self.saved.iter();
         for l in &self.layers {
-            if let Mixer::Delta { conv, s, .. } = &l.mixer {
+            if let Mixer::Delta { conv, s, .. } | Mixer::Kda { conv, s, .. } = &l.mixer {
                 let (conv, s) = (&conv[self.cur], &s[self.cur]);
                 let (bc, bs) = it.next().ok_or_else(|| anyhow::anyhow!("restore_state without save_state"))?;
                 g.dtod(bc, 0, conv, 0, conv.len())?;
@@ -5231,6 +5319,77 @@ impl<'a> GpuModel<'a> {
                         if oq != 0 { g.gemvq(out, p("o"), c.ssm_d_inner, oq, p("mix"), ne, nt)?; } else { mv(out, "o", c.ssm_d_inner, "mix", ne)?; }
                     }
                 }
+                Mixer::Kda { q, k, v, fa, ga, beta, dt_bias, a, conv_w, norm, out, conv, s, snap } => {
+                    ensure!(self.rows.is_empty() && self.rope_offset == 0 && !self.mrope && kw == 0,
+                        "Ling KDA decode supports single-slot rows only (no --parallel slots, M-RoPE or windowed KV)");
+                    let (dk, di, ch3) = (c.ssm_d_state, c.ssm_d_inner, 3 * c.ssm_d_inner);
+                    for r in 0..nt {
+                        let (hx, qr, yr, fr, zr, br, orr) = (
+                            p("h") + (4 * r * ne) as u64, p("qkv") + (4 * r * ch3) as u64, p("y") + (4 * r * ch3) as u64,
+                            p("fa") + (4 * r * di) as u64, p("z") + (4 * r * di) as u64, p("beta") + (4 * r * c.n_head) as u64,
+                            p("o") + (4 * r * di) as u64,
+                        );
+                        g.gemv(q, hx, qr)?;
+                        g.gemv(k, hx, qr + (4 * di) as u64)?;
+                        g.gemv(v, hx, qr + (8 * di) as u64)?;
+                        g.gemv(fa, hx, fr)?;
+                        g.gemv(ga, hx, zr)?;
+                        g.gemv(beta, hx, br)?;
+                        g.conv_silu(qr, conv[self.cur].addr(), conv_w.ptr, yr, ch3, c.ssm_conv, 0, eps)?;
+                        g.l2_norm(yr, dk, 2 * c.n_head, ch3, 2 * c.n_head, eps)?;
+                        let snap_s = if nt > 1 { snap.as_ref().map_or(0, |(_, ss)| ss.addr() + (r * s[self.cur].len()) as u64) } else { 0 };
+                        g.kda_step(yr, s[self.cur].addr(), br, fr, dt_bias.ptr, a.ptr, orr, c.n_head, dk, c.kda_lower_bound, 1.0 / (dk as f32).sqrt(), snap_s)?;
+                        if nt > 1 {
+                            if let Some((sc, _)) = snap {
+                                let cb = &conv[self.cur];
+                                g.dtod(cb, 0, sc, r * cb.len(), cb.len())?;
+                            }
+                        }
+                        g.norm_gate_sig(orr, norm.ptr, zr, dk, c.n_head, eps, 0)?;
+                        g.gemv(out, orr, p("mix") + (4 * r * ne) as u64)?;
+                    }
+                }
+                Mixer::Mla { qa, qa_norm, qb, kva, kva_norm, kb, vb, gate, o, kc } => {
+                    ensure!(self.rows.is_empty() && self.rope_offset == 0 && !self.mrope && kw == 0,
+                        "Ling MLA decode supports single-slot rows only (no --parallel slots, M-RoPE or windowed KV)");
+                    let (kl, vl, vlat, nope) = (c.mla_key_len, c.mla_val_len, c.kv_lora_rank, c.mla_key_len - c.n_rot);
+                    let kb_head = kb.ty.row_bytes(kb.cols as u64) * (kb.rows / c.n_head);
+                    let vb_head = vb.ty.row_bytes(vb.cols as u64) * (vb.rows / c.n_head);
+                    for r in 0..nt {
+                        let (hx, qrr, qbr, kvar, qcr, a512, attr, br) = (
+                            p("h") + (4 * r * ne) as u64, p("qr") + (4 * r * c.q_lora_rank) as u64,
+                            p("qb") + (4 * r * c.n_head * kl) as u64, p("kva") + (4 * r * kl) as u64,
+                            p("qc") + (4 * r * c.n_head * kl) as u64, p("att512") + (4 * r * c.n_head * vlat) as u64,
+                            p("att") + (4 * r * c.n_head * vl) as u64, p("beta") + (4 * r * c.n_head) as u64,
+                        );
+                        let srow = step + (8 * r) as u64;
+                        g.gemv(qa, hx, qrr)?;
+                        g.rms_norm(qrr, c.q_lora_rank, qa_norm.ptr, qrr, c.q_lora_rank, c.q_lora_rank, 1, eps)?;
+                        g.gemv(qb, qrr, qbr)?;
+                        g.gemv(kva, hx, kvar)?;
+                        g.rms_norm(kvar, kl, kva_norm.ptr, kvar, kl, vlat, 1, eps)?;
+                        g.ling_rope(qbr, kl, c.n_head, c.n_head, nope, c.n_rot, srow, c.rope_base)?;
+                        g.ling_rope(kvar, kl, 1, 1, vlat, c.n_rot, srow, c.rope_base)?;
+                        g.ling_kvstore_cnt(kvar, kc[self.cur].addr(), srow, p("cnt"), r, kl)?;
+                        for h in 0..c.n_head {
+                            let mut w = kb.clone();
+                            w.ptr += (h * kb_head) as u64;
+                            w.rows = vlat;
+                            g.gemv(&w, qbr + (4 * h * kl) as u64, qcr + (4 * h * kl) as u64)?;
+                        }
+                        g.ling_qscale(qcr, qbr, c.n_head, 1.0 / (kl as f32).sqrt())?;
+                        g.mla_attn(qcr, kc[self.cur].addr(), 0, p("cnt") + (4 * r) as u64, a512, 1, c.n_head, kl, vlat, 0, self.ctx, 0, 0, 1.0)?;
+                        g.gemv(gate, hx, br)?;
+                        for h in 0..c.n_head {
+                            let mut w = vb.clone();
+                            w.ptr += (h * vb_head) as u64;
+                            w.rows = vl;
+                            g.gemv(&w, a512 + (4 * h * vlat) as u64, attr + (4 * h * vl) as u64)?;
+                        }
+                        g.ling_gate_head(attr, br, c.n_head, vl)?;
+                        g.gemv(o, attr, p("mix") + (4 * r * ne) as u64)?;
+                    }
+                }
                 Mixer::Attn { q, k, v, gate: Some(gate), o, kc, vc, .. } if c.arch == "minicpm5_moe" => {
                     ensure!(self.rows.is_empty() && self.rope_offset == 0 && !self.mrope && kw == 0,
                         "MiniCPM5 decode supports single-slot rows only (no --parallel slots, M-RoPE or windowed KV)");
@@ -5486,6 +5645,7 @@ impl<'a> GpuModel<'a> {
                         })?;
                     }
                     let route = || match bias {
+                        Some(bias) if c.arch == "bailingmoe3" => g.ling_moe_route(p("rl"), bias.ptr, c.n_expert, k, c.expert_weights_scale, lx.table_dev.addr(), ids, p("wts"), slots, p("wh"), p("h"), mb, ne, w.layout.h, step, nt, pid, hid, hmin, c.expert_group_count, c.expert_group_used),
                         Some(bias) => g.minicpm5_moe_route(p("rl"), bias.ptr, c.n_expert, k, c.expert_weights_scale, lx.table_dev.addr(), ids, p("wts"), slots, p("wh"), p("h"), mb, ne, w.layout.h, step, nt, pid, hid, hmin),
                         None => g.moe_route(p("rl"), c.n_expert, k, c.expert_weights_scale, lx.table_dev.addr(), ids, p("wts"), slots, p("wh"), p("h"), mb, ne, w.layout.h, step, nt, pid, c.router_sigmoid, hid, hmin),
                     };

@@ -893,7 +893,7 @@ impl Gpu {
         // Per family: the largest static usage, dynamic opt-in and carveout seen, logged once after the load.
         let mut smem: BTreeMap<&'static str, (usize, Option<usize>, Option<i32>)> = BTreeMap::new();
         let carveout_mode = carveout_mode();
-        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string()]) {
+        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string(), "ling_moe_route".to_string(), "kda_step".to_string(), "ling_rope".to_string(), "ling_kvstore_cnt".to_string(), "ling_qscale".to_string(), "ling_gate_head".to_string()]) {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
             let need = dyn_shmem_need(&n);
@@ -2690,6 +2690,39 @@ impl Backend for Gpu {
 
     fn sigmoid_mul(&self, x: u64, gate: u64, n: usize) -> anyhow::Result<()> {
         launch!(self, "minicpm5_sigmoid_mul", cfg((n.div_ceil(256) as u32, 1), 256, 0), x, gate, n as i32);
+        Ok(())
+    }
+
+    fn ling_moe_route(&self, p: u64, bias: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, hid: u64, hmin: i32, ngroups: usize, gused: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(n <= 256 && k <= 32 && bias != 0 && ngroups >= 1 && ngroups <= 32 && gused <= ngroups, "Ling route: {n} experts in {ngroups} groups, top {k}");
+        launch!(self, "ling_moe_route", cfg((1, 1), 256, 0), p, n as i32, k as i32, extra_scale, table, ids, wts, slots, wh, h, mb, nh as i32, h_off as i32, step, t as i32, pid, 1i32, hid, hmin, bias, ngroups as i32, gused as i32);
+        Ok(())
+    }
+
+    fn kda_step(&self, y: u64, s: u64, beta: u64, g: u64, dt_bias: u64, a: u64, o: u64, nh: usize, dk: usize, lb: f32, scale: f32, snap: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(dk == 128, "kda_step: head dim {dk} (the kernel takes 128)");
+        launch!(self, "kda_step", cfg((nh as u32, 1), 128, 0), y, s, beta, g, dt_bias, a, o, nh as i32, dk as i32, lb, scale, snap);
+        Ok(())
+    }
+
+    fn ling_rope(&self, x: u64, stride: usize, rows: usize, per: usize, off: usize, n_rot: usize, step: u64, base: f32) -> anyhow::Result<()> {
+        anyhow::ensure!(n_rot % 2 == 0 && n_rot <= 512, "ling_rope: rotation dim {n_rot}");
+        launch!(self, "ling_rope", cfg((rows as u32, 1), (n_rot / 2) as u32, 0), x, stride as i32, per as i32, off as i32, n_rot as i32, step, base);
+        Ok(())
+    }
+
+    fn ling_kvstore_cnt(&self, x: u64, kc: u64, step: u64, cnt: u64, row: usize, n: usize) -> anyhow::Result<()> {
+        launch!(self, "ling_kvstore_cnt", cfg(((n.div_ceil(256)) as u32, 1), 256, 0), x, kc, step, cnt, row as i32, n as i32);
+        Ok(())
+    }
+
+    fn ling_qscale(&self, qc: u64, qb: u64, nh: usize, scale: f32) -> anyhow::Result<()> {
+        launch!(self, "ling_qscale", cfg((((nh * 576).div_ceil(256)) as u32, 1), 256, 0), qc, qb, nh as i32, scale);
+        Ok(())
+    }
+
+    fn ling_gate_head(&self, x: u64, gate: u64, nh: usize, hd: usize) -> anyhow::Result<()> {
+        launch!(self, "ling_gate_head", Self::grid(nh * hd), x, gate, nh as i32, hd as i32);
         Ok(())
     }
 
