@@ -4,7 +4,7 @@ use crate::gguf::Gguf;
 use anyhow::{Context, bail, ensure};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LayerKind { Delta, Attn, Kda, Mla }
+pub enum LayerKind { Delta, Attn, Kda, Mla, ShortConv }
 
 /// Standalone EAGLE3 1-layer draft head parameters.
 #[derive(Clone, Debug)]
@@ -85,6 +85,8 @@ fn arch(name: &str) -> Option<Arch> {
         "qwen3" | "qwen3moe" | "minicpm5_moe" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
         // Ling-3.0-tiny: KDA layers with absorbed-MLA layers where `attention.head_count_kv` is 1 (see `from_gguf`).
         "bailingmoe3" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: FFN_NORM },
+        // LFM3: shortconv layers where `attention.head_count_kv` is 0, full/SWA attention elsewhere (see `from_gguf`).
+        "lfm3" => Arch { hybrid: false, q_gate: false, k_interleave: false, aliases: &[] },
         _ => return None,
     })
 }
@@ -346,6 +348,10 @@ pub struct ModelConfig {
     pub expert_weights_norm: bool,
     /// KDA decay gate lower bound (`kda.gate_lower_bound`, negative for Ling; unused elsewhere).
     pub kda_lower_bound: f32,
+    /// LFM3 shortconv kernel width (`shortconv.l_cache`; 0 elsewhere).
+    pub sc_kernel: usize,
+    /// LFM3 sliding-attention RoPE base (`rope.freq_base_swa`; 0 = use `rope_base`).
+    pub rope_base_swa: f32,
     /// The rotation of the routed experts' inputs (Gyro files), if the file asks for one.
     pub hadamard: Option<Hadamard>,
     /// Sliding-window width for the layers flagged in `swa` (0 = all layers are dense).
@@ -395,7 +401,7 @@ impl ModelConfig {
         let arch = g.get("general.architecture")?.as_str().context("general.architecture")?.to_string();
         let Some(a) = self::arch(&arch) else {
             ensure!(!OWN_ARCHS.contains(&arch.as_str()), "'{arch}' models run with chat, generate, bench and serve only");
-            bail!("unsupported architecture '{arch}' (supported: qwen3, qwen3moe, qwen3next, qwen35, qwen35moe, qwen4exp, flint, sensenova_loop, minicpm5_moe, bailingmoe3)")
+            bail!("unsupported architecture '{arch}' (supported: qwen3, qwen3moe, qwen3next, qwen35, qwen35moe, qwen4exp, flint, sensenova_loop, minicpm5_moe, bailingmoe3, lfm3)")
         };
         let opt = |k: &str| g.meta.get(&format!("{arch}.{k}")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let req = |k: &str| -> anyhow::Result<usize> {
@@ -415,7 +421,21 @@ impl ModelConfig {
                 _ => v.as_u64().unwrap_or(0) != 0,
             }).collect()))
         };
-        let layers: Vec<LayerKind> = if arch == "bailingmoe3" {
+        let lfm3_kv: Option<usize> = if arch == "lfm3" {
+            // `attention.head_count_kv` is a per-layer array: 0 marks a shortconv layer, the uniform nonzero value an attention layer.
+            let key = format!("{arch}.attention.head_count_kv");
+            let arr = g.meta.get(&key).and_then(|v| v.as_arr()).with_context(|| format!("{key}: not an array"))?;
+            anyhow::ensure!(arr.len() >= n_layer, "{key} has {} entries for {n_layer} layers", arr.len());
+            let ks: Vec<usize> = arr[..n_layer].iter().map(|v| v.as_u64().unwrap_or(0) as usize).collect();
+            let kv = ks.iter().copied().find(|&k| k > 0).unwrap_or(0);
+            anyhow::ensure!(kv > 0 && ks.iter().all(|&k| k == 0 || k == kv), "lfm3: attention.head_count_kv must be one nonzero value over the attention layers");
+            Some(kv)
+        } else { None };
+        let layers: Vec<LayerKind> = if arch == "lfm3" {
+            let key = format!("{arch}.attention.head_count_kv");
+            let arr = g.meta.get(&key).and_then(|v| v.as_arr()).with_context(|| format!("{key}: not an array"))?;
+            arr[..n_layer].iter().map(|v| if v.as_u64().unwrap_or(0) != 0 { LayerKind::Attn } else { LayerKind::ShortConv }).collect()
+        } else if arch == "bailingmoe3" {
             // `attention.head_count_kv` is a per-layer array: 1 marks an absorbed-MLA layer, 0 a KDA layer.
             let key = format!("{arch}.attention.head_count_kv");
             let arr = g.meta.get(&key).and_then(|v| v.as_arr()).with_context(|| format!("{key}: not an array"))?;
@@ -534,7 +554,7 @@ impl ModelConfig {
             n_nextn,
             n_embd,
             n_head,
-            n_head_kv: if arch == "bailingmoe3" { 1 } else { req("attention.head_count_kv")? },
+            n_head_kv: if arch == "bailingmoe3" { 1 } else if let Some(kv) = lfm3_kv { kv } else { req("attention.head_count_kv")? },
             head_dim,
             n_rot: match opt("rope.dimension_count") { 0 => head_dim, v => v },
             mrope_sections: g.meta.get(&format!("{arch}.rope.dimension_sections")).and_then(|v| v.as_arr()).and_then(|a| {
@@ -563,6 +583,8 @@ impl ModelConfig {
             expert_group_used: opt("expert_group_used_count"),
             expert_weights_norm: matches!(g.meta.get(&format!("{arch}.expert_weights_norm")), Some(v) if v.as_u64() == Some(1) || matches!(v, crate::gguf::Value::Bool(true))),
             kda_lower_bound: f("kda.gate_lower_bound").unwrap_or(-5.0),
+            sc_kernel: opt("shortconv.l_cache"),
+            rope_base_swa: f("rope.freq_base_swa").unwrap_or(0.0),
             hadamard: Hadamard::from_gguf(g)?,
             n_swa,
             swa,
@@ -596,6 +618,12 @@ impl ModelConfig {
         let (nk, nv) = (c.ssm_n_group, c.ssm_dt_rank);
         anyhow::ensure!(!has_delta || (nk > 0 && nv > 0 && nv % nk == 0 && c.ssm_d_inner % nv == 0),
             "bad ssm dims: group_count {nk}, time_step_rank {nv}, inner_size {}", c.ssm_d_inner);
+        if arch == "lfm3" {
+            anyhow::ensure!((2..=8).contains(&c.sc_kernel), "lfm3: shortconv.l_cache {} (2..=8 supported)", c.sc_kernel);
+            anyhow::ensure!(c.n_rot == c.head_dim && c.head_dim == 128, "lfm3: full rotary at head_dim 128 required");
+            anyhow::ensure!((0..c.n_layer).all(|il| !c.swa[il] || c.layers[il] == LayerKind::Attn), "lfm3: sliding-window layers must be attention");
+            anyhow::ensure!(c.n_expert == 0, "lfm3: dense FFN required");
+        }
         Ok(c)
     }
 

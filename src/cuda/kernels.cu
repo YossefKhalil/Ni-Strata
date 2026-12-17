@@ -7503,6 +7503,37 @@ extern "C" __global__ void ling_kda_conv(const float* x, float* state, const flo
     for (int k = 0; k < kw - 1; k++) state[k * ch + c] = st[k];
 }
 
+// LFM3 shortconv over t rows: one thread a channel, rows in order, the (kw - 1) `bx = B * x` inputs in
+// registers (state planar [tap][channel], pushed as ling_kda_conv does). y = conv(bx) * C, no activation;
+// with `snap` the state after each of the first nsnap rows also goes to snap[r * (kw - 1) * ch].
+extern "C" __global__ void lfm3_sc_conv(const float* bcx, float* state, const float* w, float* y, int ch, int kw,
+                                        int T, int bstride, float* snap, int nsnap) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= ch) return;
+    float st[8];
+    for (int k = 0; k < kw - 1; k++) st[k] = state[k * ch + c];
+    for (int t = 0; t < T; t++) {
+        const float* r = bcx + (size_t)t * bstride;
+        float bx = r[c] * r[c + 2 * ch];
+        float acc = bx * w[c * kw + kw - 1];
+        for (int k = 0; k < kw - 1; k++) acc += st[k] * w[c * kw + k];
+        y[(size_t)t * ch + c] = acc * r[c + ch];
+        for (int k = 0; k < kw - 2; k++) st[k] = st[k + 1];
+        st[kw - 2] = bx;
+        if (snap && t < nsnap) {
+            float* sp = snap + (size_t)t * (kw - 1) * ch;
+            for (int k = 0; k < kw - 1; k++) sp[k * ch + c] = st[k];
+        }
+    }
+    for (int k = 0; k < kw - 1; k++) state[k * ch + c] = st[k];
+}
+
+// LFM3 per-head sigmoid gate over rows rows: x[row * nh * hd + h * hd + d] *= sigmoid(gate[row * nh + h]).
+extern "C" __global__ void lfm3_gate_rows(float* x, const float* gate, int rows, int nh, int hd) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < rows * nh * hd) x[idx] *= sigmoid(gate[(idx / (nh * hd)) * nh + (idx / hd) % nh]);
+}
+
 // Ling KDA recurrent step over several rows at once (decode and verify): block = one head, 1024 threads, lane =
 // threadIdx & 7, row j = threadIdx >> 3; a thread holds state s[h][j][lane + 8 k], k < 16, in registers, so a row is
 // a dot over its 8 lanes and no shared-memory atomics are needed. q (already L2-normalized) is scaled by `scale`;

@@ -154,6 +154,10 @@ enum Mixer {
     /// per-head absorbed up-projections (`kb` 3-D, `vb` 3-D), the per-head sigmoid `gate`, and the f16 latent
     /// cache (`kc`, one 576-wide row a position) per slot.
     Mla { qa: GpuTensor, qa_norm: GpuTensor, qb: GpuTensor, kva: GpuTensor, kva_norm: GpuTensor, kb: GpuTensor, vb: GpuTensor, gate: GpuTensor, o: GpuTensor, kc: Vec<Buf> },
+    /// LFM3 gated shortconv: `in_proj` (2048→6144, [B|C|x] planes), the fused depthwise conv
+    /// (`conv_w` [channel][tap] f32, `conv` the per-slot last `kw - 1` inputs) and `out_proj`.
+    /// `snap` holds per-verify-row copies of the conv state for rollback.
+    ShortConv { in_proj: GpuTensor, out_proj: GpuTensor, conv_w: GpuTensor, conv: Vec<Buf>, snap: Option<Buf> },
 }
 
 /// QSA indexer of an attention layer (qwen4exp, see `Model::qsa`): projections and norms, the pooled keys (128 floats
@@ -232,6 +236,7 @@ fn dense_ranges(l: &Layer, mut cap: usize) -> Vec<(u64, usize)> {
         Mixer::Attn { q, k, v, gate, o, .. } => { ts.extend([q, k, v]); ts.extend(gate.as_ref()); ts.push(o); }
         Mixer::Kda { q, k, v, fa, ga, out, .. } => ts.extend([q, k, v, fa, ga, out]),
         Mixer::Mla { qa, kva, qb, gate, o, .. } => ts.extend([qa, kva, qb, gate, o]),
+        Mixer::ShortConv { in_proj, out_proj, .. } => ts.extend([in_proj, out_proj]),
     }
     let mut v = Vec::new();
     for t in ts.into_iter().take(DENSE_PF_MAX) {
@@ -243,7 +248,7 @@ fn dense_ranges(l: &Layer, mut cap: usize) -> Vec<(u64, usize)> {
     v
 }
 
-struct Layer { attn_norm: Option<GpuTensor>, post_norm: Option<GpuTensor>, hc: Option<[HcRead; 2]>, mhc: Option<(u8, MhcRouter, MhcRouter)>, ple: Option<Ple>, mixer: Mixer, ffn: Ffn }
+struct Layer { attn_norm: Option<GpuTensor>, post_norm: Option<GpuTensor>, sandwich: Option<(GpuTensor, GpuTensor)>, hc: Option<[HcRead; 2]>, mhc: Option<(u8, MhcRouter, MhcRouter)>, ple: Option<Ple>, mixer: Mixer, ffn: Ffn }
 
 /// MTP draft head: the `nextn` block (layer n_layer) with its own KV cache and CPU worker.
 /// Buffers for a copy of the DeltaNet (conv, s) states of `layers` (all or none).
@@ -259,6 +264,8 @@ fn saved_lens(layers: &[Layer]) -> impl Iterator<Item = (usize, usize)> + '_ {
     layers.iter().filter_map(|l| match &l.mixer {
         Mixer::Delta { conv, s, .. } => Some((conv[0].len(), s[0].len())),
         Mixer::Kda { conv, s, .. } => Some((conv[0].len(), s[0].len())),
+        // One buffer of state; the saved pair duplicates it so the (conv, s) alignment of the other mixers holds.
+        Mixer::ShortConv { conv, .. } => Some((conv[0].len(), conv[0].len())),
         _ => None,
     })
 }
@@ -1143,6 +1150,10 @@ impl<'a> GpuModel<'a> {
         if m.cfg.arch == "bailingmoe3" {
             ensure!(gpu.name() == "cuda", "Ling (bailingmoe3) GPU execution currently requires CUDA");
         }
+        if m.cfg.arch == "lfm3" {
+            ensure!(gpu.name() == "cuda", "LFM3 (lfm3) GPU execution currently requires CUDA");
+            ensure!(ns == 1, "LFM3 (lfm3) currently supports one slot (--parallel 1)");
+        }
         let last = range.end == m.cfg.n_layer;
         // Every allocation on this device keeps the margin free, the K/V growth and scratch after the load included.
         // A margin larger than the card asks for no resident experts (the tests pass `usize::MAX / 2` for it); as a floor
@@ -1234,6 +1245,7 @@ impl<'a> GpuModel<'a> {
                 LayerKind::Delta => 4 * ((c.ssm_conv - 1) * channels + nv * c.ssm_dv() * dk),
                 LayerKind::Kda => 4 * ((c.ssm_conv - 1) * 3 * c.ssm_d_inner + c.n_head * dk * dk),
                 LayerKind::Mla => 2 * kv0 * c.mla_cache_len,
+                LayerKind::ShortConv => 4 * ((c.sc_kernel - 1) * c.n_embd),
                 LayerKind::Attn => 2 * (gpu.kv_words(kv0 * kv, c.head_dim) + gpu.kv_words_v(kv0 * kv, c.head_dim)),
             }).sum::<usize>();
             let w = part_weight_bytes(m, range.clone(), last);
@@ -1312,6 +1324,22 @@ impl<'a> GpuModel<'a> {
                 o: lt(il, "attn_output.weight")?,
                 kc: (0..ns).map(|_| gpu.zeros::<u16>(ctx * c.mla_cache_len)).collect::<anyhow::Result<_>>()?,
             },
+            LayerKind::ShortConv => {
+                // Conv weight as `lfm3_sc_conv` reads it: [channel][tap] f32, uploaded once.
+                let conv_w = {
+                    let cb = gpu.zeros::<f32>(c.n_embd * c.sc_kernel)?;
+                    let f = m.w.layer(il, "shortconv.conv.weight")?.to_f32();
+                    anyhow::ensure!(f.len() == c.n_embd * c.sc_kernel, "LFM3 conv layer {il}: {} values, expected {}", f.len(), c.n_embd * c.sc_kernel);
+                    gpu.put(&f, &cb, 0)?;
+                    GpuTensor::new(GgmlType::F32, c.n_embd, c.sc_kernel, cb)
+                };
+                Mixer::ShortConv {
+                    in_proj: lt(il, "shortconv.in_proj.weight")?, out_proj: lt(il, "shortconv.out_proj.weight")?,
+                    conv_w,
+                    conv: (0..ns).map(|_| gpu.zeros::<f32>((c.sc_kernel - 1) * c.n_embd)).collect::<anyhow::Result<_>>()?,
+                    snap: if nsnap > 0 { Some(gpu.zeros::<f32>(nsnap * (c.sc_kernel - 1) * c.n_embd)?) } else { None },
+                }
+            }
             LayerKind::Attn => {
                 let qsa_layer = qsa_on && il < c.n_layer && m.w.layer(il, "indexer.k_proj.weight").is_ok();
                 // The MTP head's layer keeps its cache in VRAM (see `mtp_forward`): its verify rows decode on the GPU.
@@ -1324,7 +1352,7 @@ impl<'a> GpuModel<'a> {
                     q: lt(il, "attn_q.weight")?, k: lt(il, "attn_k.weight")?, v: lt(il, "attn_v.weight")?,
                     qn: if c.arch == "minicpm5_moe" { None } else { Some(lt(il, "attn_q_norm.weight")?) },
                     kn: if c.arch == "minicpm5_moe" { None } else { Some(lt(il, "attn_k_norm.weight")?) },
-                    gate: if c.arch == "minicpm5_moe" { Some(lt(il, "attn_gate.weight")?) } else { None },
+                    gate: if c.arch == "minicpm5_moe" || c.arch == "lfm3" { Some(lt(il, "attn_gate.weight")?) } else { None },
                     o: lt(il, "attn_output.weight")?,
                     sink: if c.attn_sinks { Some(lt(il, "attn_sinks.weight")?) } else { None },
                     kc: (0..ns).map(|_| if head { gpu.alloc(gpu.kv_words(kv0 * kv, c.head_dim) * 2) } else { kv_alloc(gpu.as_ref(), il, gpu.kv_words(kv0 * kv, c.head_dim) * 2, cpu_reads) }).collect::<anyhow::Result<_>>()?,
@@ -1368,8 +1396,10 @@ impl<'a> GpuModel<'a> {
                     conv: GpuTensor::new(GgmlType::F32, kw.rows, kw.cols, conv),
                 })
             } else { None };
-            let (attn_norm, post_norm) = if hc.is_some() { (None, None) } else { (Some(lt(il, "attn_norm.weight")?), Some(lt(il, "post_attention_norm.weight")?)) };
-            Ok(Layer { attn_norm, post_norm, hc, mhc, ple, mixer, ffn })
+            let (attn_norm, post_norm) = if hc.is_some() { (None, None) } else { (Some(lt(il, "attn_norm.weight")?), Some(lt(il, if c.arch == "lfm3" { "ffn_norm.weight" } else { "post_attention_norm.weight" })?)) };
+            // LFM3 sandwich norms: post-attention (on the branch, before the residual) and post-FFN.
+            let sandwich = if c.arch == "lfm3" { Some((lt(il, "post_attention_norm.weight")?, lt(il, "post_ffw_norm.weight")?)) } else { None };
+            Ok(Layer { attn_norm, post_norm, sandwich, hc, mhc, ple, mixer, ffn })
         };
         let layers = range.clone().map(|il| load_layer(il, c.layers[il])).collect::<anyhow::Result<Vec<_>>>()?;
         let (output_norm, output_hc) = if !last { (None, None) } else if c.hc_n > 0 { (None, Some(hc_read("output_hc_")?)) } else { (Some(up("output_norm.weight")?), None) };
@@ -1529,6 +1559,7 @@ impl<'a> GpuModel<'a> {
                 let layer = Layer {
                     attn_norm: None,
                     post_norm: Some(lt(il, "post_attention_norm.weight")?),
+                    sandwich: None,
                     hc: None,
                     mhc: None,
                     ple: None,
@@ -1640,6 +1671,11 @@ impl<'a> GpuModel<'a> {
             sizes.extend([("qr", c.q_lora_rank), ("qrxq", c.q_lora_rank * 9 / 32), ("kva", c.mla_cache_len),
                           ("qb", c.n_head * c.mla_key_len), ("qc", c.n_head * c.mla_cache_len),
                           ("att512", c.n_head * c.kv_lora_rank), ("fa", c.ssm_d_inner), ("cnt", 1)]);
+        }
+        if c.arch == "lfm3" {
+            // "qkv"/"y" are sized by the SSM channels (0 here): override with the shortconv rows
+            // (the in-proj output [B|C|x] and its conv output); the attention gate rides in "qkv" too.
+            sizes.extend([("qkv", 3 * c.n_embd), ("y", c.n_embd)]);
         }
         if c.hc_n > 0 {
             let d = c.hc_n * c.n_embd;
@@ -2077,6 +2113,7 @@ impl<'a> GpuModel<'a> {
             match &l.mixer {
                 Mixer::Delta { conv, s, .. } => { self.gpu.memset(&conv[self.cur])?; self.gpu.memset(&s[self.cur])?; }
                 Mixer::Kda { conv, s, .. } => { self.gpu.memset(&conv[self.cur])?; self.gpu.memset(&s[self.cur])?; }
+                Mixer::ShortConv { conv, .. } => { self.gpu.memset(&conv[self.cur])?; }
                 Mixer::Attn { kc, vc, .. } if !shrink => { self.gpu.memset(&kc[self.cur])?; self.gpu.memset(&vc[self.cur])?; }
                 Mixer::Attn { .. } => {}
                 Mixer::Mla { kc, .. } => { self.gpu.memset(&kc[self.cur])?; }
@@ -3156,6 +3193,12 @@ impl<'a> GpuModel<'a> {
                 g.dtod(conv, 0, bc, 0, conv.len())?;
                 g.dtod(s, 0, bs, 0, s.len())?;
             }
+            if let Mixer::ShortConv { conv, .. } = &l.mixer {
+                let conv = &conv[self.cur];
+                let (bc, bs) = it.next().unwrap();
+                g.dtod(conv, 0, bc, 0, conv.len())?;
+                g.dtod(conv, 0, bs, 0, conv.len())?;
+            }
         }
         if let Some(h) = &self.mtp {
             let src = h.eagle.as_ref().map_or(&self.x, |e| &e.cur_g);
@@ -3701,7 +3744,7 @@ impl<'a> GpuModel<'a> {
     /// Whether the model has recurrent layers, on this part or not: every part, and an `rpc-worker`, then takes
     /// the same rollback path.
     fn has_delta(&self) -> bool {
-        self.m.cfg.layers.contains(&LayerKind::Delta) || self.m.cfg.layers.contains(&LayerKind::Kda)
+        self.m.cfg.layers.contains(&LayerKind::Delta) || self.m.cfg.layers.contains(&LayerKind::Kda) || self.m.cfg.layers.contains(&LayerKind::ShortConv)
     }
 
     /// Keep only the first `keep` tokens of the last `verify`, which started at position `start` (1 <= keep <= `k`):
@@ -3755,6 +3798,12 @@ impl<'a> GpuModel<'a> {
                             let (nc, ns) = (conv.len(), s.len());
                             g.dtod(sc, (keep - 1) * nc, conv, 0, nc)?;
                             g.dtod(ss, (keep - 1) * ns, s, 0, ns)?;
+                        }
+                        if let Mixer::ShortConv { conv, snap: Some(sc), .. } = &l.mixer {
+                            // Per verify position, like the KDA conv: slot `keep - 1` is the kept state.
+                            let conv = &conv[self.cur];
+                            let nc = conv.len();
+                            g.dtod(sc, (keep - 1) * nc, conv, 0, nc)?;
                         }
                     }
                     Ok(())
@@ -3827,6 +3876,11 @@ impl<'a> GpuModel<'a> {
                 let (bc, bs) = it.next().ok_or_else(|| anyhow::anyhow!("restore_state without save_state"))?;
                 g.dtod(bc, 0, conv, 0, conv.len())?;
                 g.dtod(bs, 0, s, 0, s.len())?;
+            }
+            if let Mixer::ShortConv { conv, .. } = &l.mixer {
+                let conv = &conv[self.cur];
+                let (bc, _bs) = it.next().ok_or_else(|| anyhow::anyhow!("restore_state without save_state"))?;
+                g.dtod(bc, 0, conv, 0, conv.len())?;
             }
         }
         self.pos = self.saved_pos;
@@ -5322,6 +5376,24 @@ impl<'a> GpuModel<'a> {
                         if oq != 0 { g.gemvq(out, p("o"), c.ssm_d_inner, oq, p("mix"), ne, nt)?; } else { mv(out, "o", c.ssm_d_inner, "mix", ne)?; }
                     }
                 }
+                Mixer::ShortConv { in_proj, out_proj, conv_w, conv, snap } => {
+                    ensure!(self.rows.is_empty() && self.rope_offset == 0 && !self.mrope && kw == 0,
+                        "LFM3 shortconv decode supports single-slot rows only (no --parallel slots, M-RoPE or windowed KV)");
+                    let cs = if nt > 1 { snap.as_ref().map_or(0, |b| b.addr()) } else { 0 };
+                    if mixer_gemm {
+                        g.gemm_dense(in_proj, nt, p("h"), ne, p("qkv"), 3 * ne, 0)?;
+                    } else {
+                        mv(in_proj, "h", ne, "qkv", 3 * ne)?;
+                    }
+                    g.lfm3_sc_conv(p("qkv"), conv[self.cur].addr(), conv_w.ptr, p("y"), ne, c.sc_kernel, nt, 3 * ne, cs, self.nsnap)?;
+                    if mixer_gemm {
+                        g.gemm_dense(out_proj, nt, p("y"), ne, p("mix"), ne, 0)?;
+                    } else {
+                        mv(out_proj, "y", ne, "mix", ne)?;
+                    }
+                    let sw = l.sandwich.as_ref().context("LFM3 layer without sandwich norms")?.0.ptr;
+                    g.rms_norm(p("mix"), ne, sw, p("mix"), ne, ne, nt, eps)?;
+                }
                 Mixer::Kda { q, k, v, fa, ga, beta, dt_bias, a, conv_w, norm, out, conv, s, snap } => {
                     ensure!(self.rows.is_empty() && self.rope_offset == 0 && !self.mrope && kw == 0,
                         "Ling KDA decode supports single-slot rows only (no --parallel slots, M-RoPE or windowed KV)");
@@ -5388,6 +5460,41 @@ impl<'a> GpuModel<'a> {
                         nh, nkv, hd, 1.0 / (hd as f32).sqrt(), gq, nt, 0, 0, 0, 0, 0)?;
                     g.sigmoid_mul(p("att"), p("q"), nt * nh * hd)?;
                     mv(o, "att", nh * hd, "mix", ne)?;
+                }
+                Mixer::Attn { q, k, v, gate: Some(gate), qn, kn, o, kc, vc, .. } if c.arch == "lfm3" => {
+                    ensure!(self.rows.is_empty() && self.rope_offset == 0 && !self.mrope && kw == 0,
+                        "LFM3 decode supports single-slot rows only (no --parallel slots, M-RoPE or windowed KV)");
+                    let (qn, kn) = (qn.as_ref().context("missing Q normalization")?, kn.as_ref().context("missing K normalization")?);
+                    let base = if c.swa.get(il).copied().unwrap_or(false) && c.rope_base_swa > 0.0 { c.rope_base_swa } else { c.rope_base };
+                    if mixer_gemm {
+                        g.gemm_dense(q, nt, p("h"), ne, p("qg"), nh * hd, 0)?;
+                        g.batch(&mut || {
+                            g.gemm_dense(k, nt, p("h"), ne, p("kraw"), kv, crate::backend::SAME_X)?;
+                            g.gemm_dense(v, nt, p("h"), ne, p("v"), kv, crate::backend::SAME_X)?;
+                            g.gemm_dense(gate, nt, p("h"), ne, p("qkv"), nh, crate::backend::SAME_X)
+                        })?;
+                    } else {
+                        g.batch(&mut || { mv2(q, k, "qg", "kraw")?; mv(v, "h", ne, "v", kv)?; mv(gate, "h", ne, "qkv", nh) })?;
+                    }
+                    if use_rope {
+                        g.rms_norm_rope_qk(p("qg"), hd, qn.ptr, p("q"), nt * nh, nh, p("kraw"), kn.ptr, p("k"), nt * nkv, nkv,
+                                           hd, eps, c.n_rot, step, base, p("v"), kc[self.cur].addr(), vc[self.cur].addr())?;
+                    } else {
+                        g.rms_norm(p("qg"), hd, qn.ptr, p("q"), hd, hd, nt * nh, eps)?;
+                        g.rms_norm(p("kraw"), hd, kn.ptr, p("k"), hd, hd, nt * nkv, eps)?;
+                        g.kv_store(p("k"), p("v"), kc[self.cur].addr(), vc[self.cur].addr(), kv, nt, step, hd)?;
+                    }
+                    if kv_only { return Ok(0) }
+                    g.attn_decode_q(p("q"), kc[self.cur].addr(), vc[self.cur].addr(), 0, p("att"), p("attp"), step, nh, nkv, hd,
+                                    1.0 / (hd as f32).sqrt(), gq, nt, 0, 0, 0, sink_addr, win)?;
+                    g.lfm3_gate_rows(p("att"), p("qkv"), nt, nh, hd)?;
+                    if vg && (nh * hd) % 64 == 0 {
+                        g.gemm_dense(o, nt, p("att"), nh * hd, p("mix"), ne, 0)?;
+                    } else {
+                        mv(o, "att", nh * hd, "mix", ne)?;
+                    }
+                    let sw = l.sandwich.as_ref().context("LFM3 layer without sandwich norms")?.0.ptr;
+                    g.rms_norm(p("mix"), ne, sw, p("mix"), ne, ne, nt, eps)?;
                 }
                 Mixer::Attn { q, k, v, qn, kn, o, kc, vc, qsa, .. } => {
                     let (qn, kn) = (qn.as_ref().context("missing Q normalization")?, kn.as_ref().context("missing K normalization")?);
@@ -5565,6 +5672,9 @@ impl<'a> GpuModel<'a> {
                             g.dtod(&self.bufs["ye"], 0, &self.x, 0, 4 * nt * ne)?;
                         }
                         return Ok(0);
+                    }
+                    if let Some((_, fw)) = &l.sandwich {
+                        g.rms_norm(p("ye"), ne, fw.ptr, p("ye"), ne, ne, nt, eps)?;
                     }
                     return Ok(p("ye"));
                 }

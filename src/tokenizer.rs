@@ -96,6 +96,7 @@ impl Tokenizer {
             "flint" => &FLINT_RE,
             "minicpm5" => &MINICPM5_RE, // tokenizer.ggml.pre, independent of general.architecture = minicpm5_moe
             "bailingmoe2" => &[BAILING_RE],
+            "lfm2" => &[GLM4_RE], // llama.cpp LLAMA3 pre-tokenizer (LFM3), with ignore_merges below
             "glm4" | "glm5" | "chatglm-bpe" => &[GLM4_RE],
             "inkling2" | "gigachat4" => &[GPT4O_RE],
             "raon" => &[RAON_RE],
@@ -113,7 +114,7 @@ impl Tokenizer {
         let vocab: HashMap<String, u32> = tokens.iter().enumerate().map(|(i, t)| (t.clone(), i as u32)).collect();
         let merges = known_merges(&vocab, merges);
         // llama.cpp `qwen4`: the QWEN35 split, and a piece already in the vocabulary is one token (`ignore_merges`).
-        let bpe = BPE::builder().vocab_and_merges(vocab, merges).ignore_merges(pre == "qwen4").build().map_err(|e| anyhow!("{e}"))?;
+        let bpe = BPE::builder().vocab_and_merges(vocab, merges).ignore_merges(pre == "qwen4" || pre == "lfm2").build().map_err(|e| anyhow!("{e}"))?;
 
         let mut inner = tokenizers::Tokenizer::new(bpe);
         if pre == "raon" {

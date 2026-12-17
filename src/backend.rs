@@ -604,6 +604,12 @@ pub trait Backend: Send {
     /// Ling KDA fused depthwise conv of `t` rows: one thread a channel, the inputs of `kw - 1` taps kept in registers;
     /// `snap` (not 0) receives the state after each row, `(kw - 1) * ch` floats apart, for the first `nsnap` rows.
     fn ling_kda_conv(&self, _x: u64, _state: u64, _w: u64, _y: u64, _ch: usize, _kw: usize, _t: usize, _snap: u64, _nsnap: usize) -> anyhow::Result<()> { anyhow::bail!("{}: KDA conv not implemented", self.name()) }
+    /// LFM3 shortconv of `t` rows: `x` rows are `[B | C | x]` planes (`bstride` floats apart, `3 * ch`
+    /// for a packed row); `state` holds the last `kw - 1` `B * x` inputs `[tap][channel]`; `snap`
+    /// (not 0) receives the state after each of the first `nsnap` rows, `(kw - 1) * ch` apart.
+    fn lfm3_sc_conv(&self, _x: u64, _state: u64, _w: u64, _y: u64, _ch: usize, _kw: usize, _t: usize, _bstride: usize, _snap: u64, _nsnap: usize) -> anyhow::Result<()> { anyhow::bail!("{}: LFM3 shortconv not implemented", self.name()) }
+    /// LFM3 per-head sigmoid output gate over `rows` rows: `x[t, h, :] *= sigmoid(gate[t, h])`.
+    fn lfm3_gate_rows(&self, _x: u64, _gate: u64, _rows: usize, _nh: usize, _hd: usize) -> anyhow::Result<()> { anyhow::bail!("{}: LFM3 attention gate not implemented", self.name()) }
     /// Ling KDA recurrent step of `t` rows at once (see `kda_step`); `snap` gets the state after each of the first
     /// `nsnap` rows.
     fn ling_kda_step_rows(&self, _y: u64, _s: u64, _beta: u64, _g: u64, _dt_bias: u64, _a: u64, _o: u64, _nh: usize, _dk: usize, _lb: f32, _scale: f32, _snap: u64, _t: usize, _ch3: usize, _di: usize, _nv: usize, _nsnap: usize) -> anyhow::Result<()> { anyhow::bail!("{}: KDA step not implemented", self.name()) }

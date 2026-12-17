@@ -116,6 +116,11 @@ impl State {
                     conv: vec![0.0; (c.ssm_conv - 1) * 3 * c.ssm_d_inner],
                     s: vec![0.0; c.n_head * c.ssm_d_state * c.ssm_d_state],
                 },
+                // The CPU reference forward has no LFM3 layers yet; the state shape only sizes the buffers.
+                LayerKind::ShortConv => LayerState::Recurrent {
+                    conv: vec![0.0; c.sc_kernel.saturating_sub(1) * c.n_embd],
+                    s: vec![],
+                },
             })
             .collect();
         let ple = if c.n_embd_ple > 0 { PLE_HIST * c.hc_n * c.n_embd } else { 0 };

@@ -893,7 +893,7 @@ impl Gpu {
         // Per family: the largest static usage, dynamic opt-in and carveout seen, logged once after the load.
         let mut smem: BTreeMap<&'static str, (usize, Option<usize>, Option<i32>)> = BTreeMap::new();
         let carveout_mode = carveout_mode();
-        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string(), "ling_moe_route".to_string(), "ling_router_topk".to_string(), "kda_step".to_string(), "ling_rope".to_string(), "ling_kvstore_cnt".to_string(), "ling_qscale".to_string(), "ling_gate_head".to_string(), "ling_kda_conv".to_string(), "ling_kda_step".to_string(), "ling_kda_decay".to_string(), "ling_kda_scan".to_string(), "ling_kb_absorb".to_string(), "ling_vb_gate".to_string(), "ling_kvstore_cnt_rows".to_string()]) {
+        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string(), "ling_moe_route".to_string(), "ling_router_topk".to_string(), "kda_step".to_string(), "ling_rope".to_string(), "ling_kvstore_cnt".to_string(), "ling_qscale".to_string(), "ling_gate_head".to_string(), "ling_kda_conv".to_string(), "ling_kda_step".to_string(), "ling_kda_decay".to_string(), "ling_kda_scan".to_string(), "ling_kb_absorb".to_string(), "ling_vb_gate".to_string(), "ling_kvstore_cnt_rows".to_string(), "lfm3_sc_conv".to_string(), "lfm3_gate_rows".to_string()]) {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
             let need = dyn_shmem_need(&n);
@@ -2747,6 +2747,18 @@ impl Backend for Gpu {
     fn ling_kda_conv(&self, x: u64, state: u64, w: u64, y: u64, ch: usize, kw: usize, t: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
         anyhow::ensure!(kw >= 2 && kw <= 8 && ch > 0, "ling_kda_conv: {ch} channels, {kw} taps");
         launch!(self, "ling_kda_conv", cfg((ch.div_ceil(128) as u32, 1), 128, 0), x, state, w, y, ch as i32, kw as i32, t as i32, snap, nsnap as i32);
+        Ok(())
+    }
+
+    fn lfm3_sc_conv(&self, x: u64, state: u64, w: u64, y: u64, ch: usize, kw: usize, t: usize, bstride: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(kw >= 2 && kw <= 8 && ch > 0 && bstride >= 3 * ch, "lfm3_sc_conv: {ch} channels, {kw} taps, stride {bstride}");
+        launch!(self, "lfm3_sc_conv", cfg((ch.div_ceil(128) as u32, 1), 128, 0), x, state, w, y, ch as i32, kw as i32, t as i32, bstride as i32, snap, nsnap as i32);
+        Ok(())
+    }
+
+    fn lfm3_gate_rows(&self, x: u64, gate: u64, rows: usize, nh: usize, hd: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(rows > 0 && nh > 0 && hd > 0, "lfm3_gate_rows: {rows} rows, {nh} heads of {hd}");
+        launch!(self, "lfm3_gate_rows", Self::grid(rows * nh * hd), x, gate, rows as i32, nh as i32, hd as i32);
         Ok(())
     }
 

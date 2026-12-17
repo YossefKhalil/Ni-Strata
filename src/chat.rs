@@ -264,6 +264,10 @@ pub enum Template {
     /// `detailed thinking on|off` line in the system turn, think blocks always preserved, and
     /// `<tool_call>{name}<arg_key>..</arg_key><arg_value>..</arg_value></tool_call>` calls.
     Ling,
+    /// LFM3 (lfm3): BOS-prefixed ChatML turns, tools as JSON lines in the system turn, `<tool_call>`
+    /// calls (parsed like Qwen3.6's), tool replies in `<tool_response>`, and a `<think>` generation
+    /// prompt that closes at once when thinking is off.
+    Lfm3,
 }
 
 const XML_RULES: &str = "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n</IMPORTANT>";
@@ -395,6 +399,51 @@ fn render_ling(msgs: &[Msg], tools: &[Json], think: bool, generate: bool) -> Str
         s += "<role>ASSISTANT</role>";
         s += if think { "\n<think>" } else { "\n<think></think>" };
     }
+    s
+}
+
+/// LFM3's chat template (the GGUF's `tokenizer.chat_template`): see `Template::Lfm3`. The model's
+/// template starts with the BOS piece and (with `add_bos_token` off) this renderer owns it.
+fn render_lfm3(msgs: &[Msg], tools: &[Json], think: bool, preserve: bool, generate: bool) -> String {
+    let mut s = String::from("<|startoftext|>");
+    let (sys, start) = if msgs.first().is_some_and(|m| m.role == "system") { (&msgs[0].content, 1) } else { ("", 0) };
+    if !tools.is_empty() {
+        s += "<|im_start|>system\n";
+        if !sys.is_empty() { s += sys; s += "\n\n"; }
+        s += "<tools>";
+        for t in tools { s += "\n"; s += &t.dump(); }
+        s += "\n</tools><|im_end|>\n";
+    } else if !sys.is_empty() {
+        s += &format!("<|im_start|>system\n{sys}<|im_end|>\n");
+    }
+    let lq = last_query(msgs, false) as i64;
+    for (i, m) in msgs.iter().enumerate().skip(start) {
+        match m.role.as_str() {
+            "assistant" => {
+                let (r, c) = split_think(m, &m.content);
+                s += "<|im_start|>assistant\n";
+                if preserve || i as i64 > lq { s += &format!("<think>{}</think>", r); } else { s += "<think></think>"; }
+                s += c;
+                for (k, call) in m.calls.iter().enumerate() {
+                    if k > 0 { s += "\n\n"; }
+                    s += &format!("<tool_call>\n<function={}>\n", call.name);
+                    if let Json::Obj(o) = &call.args {
+                        for (k, v) in o { s += &format!("<parameter={k}>\n{}\n</parameter>\n", v.param()); }
+                    }
+                    s += "</function>\n</tool_call>";
+                }
+                s += "<|im_end|>\n";
+            }
+            "tool" => {
+                s += "<|im_start|>tool\n";
+                if m.content.contains("<tool_response>") { s += &m.content; }
+                else { s += &format!("<tool_response>\n{}\n</tool_response>", m.content); }
+                s += "<|im_end|>\n";
+            }
+            _ => s += &format!("<|im_start|>{}\n{}<|im_end|>\n", m.role, m.content),
+        }
+    }
+    if generate { s += if think { "<|im_start|>assistant\n<think>" } else { "<|im_start|>assistant\n<think></think>" }; }
     s
 }
 
@@ -768,6 +817,7 @@ impl Template {
             Some(s) if s.contains("｜DSML｜") => Template::Ds,
             Some(s) if s.contains("<|observation|>") && s.contains("<|begin_of_text|>") => Template::Flint,
             Some(s) if s.contains("<|role_end|>") && s.contains("<role>") => Template::Ling,
+            Some(s) if s.contains("<tool_response>") && s.contains("<|vision_start|>") => Template::Lfm3,
             Some(s) if !s.contains("<function=") && s.contains(TAG) => Template::Json { reasoning: s.contains("reasoning_content"), hybrid: s.contains("enable_thinking") },
             _ => Template::Xml,
         }
@@ -775,7 +825,7 @@ impl Template {
 
     /// Whether forced `--thinking-budget` close uses newlines (`\n</think>\n\n`, e.g. Qwen3.6) vs bare `</think>`
     /// (Qwen4 renders `<think>{r.trim()}</think>{c.trim()}` with no newlines around `</think>`).
-    pub fn think_close_newlines(&self) -> bool { !matches!(self, Template::Qwen4 { .. }) }
+    pub fn think_close_newlines(&self) -> bool { !matches!(self, Template::Qwen4 { .. } | Template::Lfm3) }
 
     /// The prompt for `msgs` and `tools` (from `tool_def`). `generate` adds the assistant header the reply follows;
     /// `think` false closes the think block at once where the template has one. `preserve` prints the think block of
@@ -792,6 +842,7 @@ impl Template {
             Template::Ds => s += &render_ds(msgs, tools, think, preserve, generate),
             Template::Qwen4 { effort } => s += &render_qwen4(msgs, tools, effort, think, preserve, generate),
             Template::Ling => s += &render_ling(msgs, tools, think, generate),
+            Template::Lfm3 => s += &render_lfm3(msgs, tools, think, preserve, generate),
             Template::Xml => {
                 // Every leading system message goes into the one system block (SillyTavern sends a card as many).
                 let n_sys = msgs.iter().take_while(|m| m.role == "system").count();

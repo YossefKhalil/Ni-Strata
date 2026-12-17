@@ -131,11 +131,13 @@ fn plan(m: &Model, chunk: usize) -> Plan {
     // Ling's absorbed query row (nh * cache_len wide) and latent output (nh * kv_lora) need wider a/d regions,
     // and its KDA decay input (`fa`) plus beta ride in `e`.
     let ling = c.arch == "bailingmoe3";
-    let (a, b, c2, d, e) = (take((2 * q).max(channels).max(2 * ne).max(if ling { c.n_head * c.mla_cache_len } else { 0 })),
+    // LFM3: the in-proj row (3 * ne) rides in `a`, the per-token attention gate (n_head) in `e`.
+    let lfm = c.arch == "lfm3";
+    let (a, b, c2, d, e) = (take((2 * q).max(channels).max(2 * ne).max(if ling { c.n_head * c.mla_cache_len } else { 0 }).max(if lfm { 3 * ne } else { 0 })),
         take(q.max(c.ssm_d_inner).max(if ling { c.n_head * c.mla_key_len } else { 0 })),
         take(channels.max(3 * kv).max(if c.idx_top_k > 0 { (1 + 2 * super::QSA_H) * super::QSA_D } else { 0 })),
         take(q.max(c.ssm_d_inner).max(if ling { c.n_head * c.kv_lora_rank } else { 0 })),
-        take(if ling { c.ssm_d_inner + nv } else { 2 * nv }));
+        take(if ling { c.ssm_d_inner + nv } else if lfm { c.n_head } else { 2 * nv }));
     let mix_end = at;
     at = base;
     let mut take = |n: usize| { let o = at; at += n * chunk; o };
@@ -163,6 +165,12 @@ fn plan(m: &Model, chunk: usize) -> Plan {
         at = at.max(total);
         let mut take = |n: usize| { let o = at; at += n * chunk; o };
         (hg, mix, mo) = (take(md), take(ne), take(ne));
+        total = at;
+    } else if lfm {
+        // The sandwich branch temp (the mixer writes it, the post norm reads it, then it adds into x).
+        at = at.max(total);
+        mix = at;
+        at += ne * chunk;
         total = at;
     }
     let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
@@ -927,7 +935,7 @@ impl GpuModel<'_> {
             // Hyper-connections / mHC: mixer and FFN outputs go to "mix" and "mo", then into the streams.
             // A batched step (`rows`) may take the decode GEMM; one request keeps the prefill GEMM's bits.
             let bf = if rows.is_some() { BATCHED } else { 0 };
-            let (mx, mact) = if c.hc_n > 0 || ly.mhc.is_some() { (at(l.mix), 0) } else { (x, 2) };
+            let (mx, mact) = if c.hc_n > 0 || ly.mhc.is_some() || c.arch == "lfm3" { (at(l.mix), 0) } else { (x, 2) };
             if let Some(pl) = &ly.ple { self.ple(pl, x, step, t, &ha)?; }
             if let Some((mk, mhc_a, _)) = &ly.mhc {
                 let s = c.mhc_streams;
@@ -1051,6 +1059,31 @@ impl GpuModel<'_> {
                                 sink.as_ref().map_or(0, |s| s.ptr), win, kvt, splits)?;
                     g.gemm_dense(o, t, rot(at(l.d), nh * hd, 0, t)?, nh * hd, mx, ne, mact | BATCHED)?;
                 }
+                Mixer::Attn { q, k, v, gate: Some(gate), qn, kn, o, kc, vc, .. } if c.arch == "lfm3" => {
+                    anyhow::ensure!(rows.is_none(), "LFM3 prefill currently supports one sequence");
+                    let (qn, kn) = (qn.as_ref().context("missing Q normalization")?, kn.as_ref().context("missing K normalization")?);
+                    let (kw, _kd) = if il < c.n_layer { self.kv_window() } else { (0, 0) };
+                    anyhow::ensure!(kw == 0, "LFM3 prefill does not support a sliding K/V window (STRATA_KV_WINDOW)");
+                    let win = c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0);
+                    let base = if win > 0 && c.rope_base_swa > 0.0 { c.rope_base_swa } else { c.rope_base };
+                    let (kraw, kk, vv) = (at(l.c), at(l.c + n * kv), at(l.c + 2 * n * kv));
+                    g.gemm_dense(q, t, hm, ne, at(l.a), nh * hd, bf)?;
+                    g.gemm_dense(k, t, hm, ne, kraw, kv, SAME_X | bf)?;
+                    g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X | bf)?;
+                    g.gemm_dense(gate, t, hm, ne, at(l.e), nh, SAME_X | bf)?;
+                    g.rms_norm(at(l.a), hd, qn.ptr, at(l.b), hd, hd, t * nh, eps)?;
+                    g.rope_neox(at(l.b), hd, t * nh, nh, c.n_rot, rope, base)?;
+                    g.rms_norm(kraw, hd, kn.ptr, kk, hd, hd, t * nkv, eps)?;
+                    g.rope_neox(kk, hd, t * nkv, nkv, c.n_rot, rope, base)?;
+                    g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
+                    g.attn_prefill_m_at(at(l.b), kc[self.cur].addr(), vc[self.cur].addr(), 0, at(l.d), step, t, nh, nkv, hd,
+                        1.0 / (hd as f32).sqrt(), 0, 0, 0, win, self.pos)?;
+                    g.lfm3_gate_rows(at(l.d), at(l.e), t, nh, hd)?;
+                    g.gemm_dense(o, t, at(l.d), nh * hd, mx, ne, mact | bf)?;
+                    let sw = ly.sandwich.as_ref().context("LFM3 layer without sandwich norms")?.0.ptr;
+                    g.rms_norm(mx, ne, sw, mx, ne, ne, t, eps)?;
+                    g.add(x, mx, t * ne)?;
+                }
                 Mixer::Attn { q, k, v, qn, kn, o, kc, vc, qsa, sink, .. } => {
                     let (qn, kn) = (qn.as_ref().context("missing Q normalization")?, kn.as_ref().context("missing K normalization")?);
                     // A sliding K/V window (`kv_reserve`): `step` holds rows. None opens with an MTP head, so the draft layer has none.
@@ -1131,6 +1164,16 @@ impl GpuModel<'_> {
                     probe(&mut tr, "attn", &pf.slab, at(l.d), nh * hd, t)?;
                     g.gemm_dense(o, t, rot(at(l.d), nh * hd, 0, t)?, nh * hd, mx, ne, mact)?;
                     pp.mark(&**g, pf_prof::ATTN)?;
+                }
+                Mixer::ShortConv { in_proj, out_proj, conv_w, conv, .. } => {
+                    anyhow::ensure!(rows.is_none(), "LFM3 prefill currently supports one sequence");
+                    g.gemm_dense(in_proj, t, hm, ne, at(l.a), 3 * ne, bf)?;
+                    g.lfm3_sc_conv(at(l.a), conv[self.cur].addr(), conv_w.ptr, at(l.b), ne, c.sc_kernel, t, 3 * ne, 0, 0)?;
+                    g.gemm_dense(out_proj, t, at(l.b), ne, mx, ne, mact | bf)?;
+                    // Sandwich: the branch output is normed before it joins the residual stream.
+                    let sw = ly.sandwich.as_ref().context("LFM3 layer without sandwich norms")?.0.ptr;
+                    g.rms_norm(mx, ne, sw, mx, ne, ne, t, eps)?;
+                    g.add(x, mx, t * ne)?;
                 }
                 Mixer::Kda { q, k, v, fa, ga, beta, dt_bias, a, conv_w, norm, out, conv, s, .. } => {
                     anyhow::ensure!(rows.is_none(), "Ling prefill currently supports one sequence");
@@ -1220,6 +1263,12 @@ impl GpuModel<'_> {
                         if mk & 2 != 0 {
                             g.dtod(&pf.slab, 4 * l.mo, &pf.slab, 0, 4 * t * ne)?;
                         }
+                    } else if c.arch == "lfm3" {
+                        // Sandwich: down writes the mix temp, the post-FFN norm runs, then it joins x.
+                        g.gemm_dense(down, t, at(l.ge), c.n_ff, at(l.mix), ne, bf)?;
+                        let fw = ly.sandwich.as_ref().context("LFM3 layer without sandwich norms")?.1.ptr;
+                        g.rms_norm(at(l.mix), ne, fw, at(l.mix), ne, ne, t, eps)?;
+                        g.add(x, at(l.mix), t * ne)?;
                     } else {
                         g.gemm_dense(down, t, at(l.ge), c.n_ff, x, ne, 2 | bf)?;
                     }
@@ -1675,7 +1724,7 @@ impl GpuModel<'_> {
                 g.put(&pos.iter().flat_map(|&p| [p as i32, 0]).collect::<Vec<_>>(), &bt.step, 0)?;
                 let mut table = vec![0u64; q.layers.len() * 2 * bt.rows];
                 for (i, ly) in q.layers.iter().enumerate() {
-                    let (a, b) = match &ly.mixer { Mixer::Attn { kc, vc, .. } => (kc, vc), Mixer::Delta { conv, s, .. } => (conv, s), Mixer::Kda { conv, s, .. } => (conv, s), Mixer::Mla { kc, .. } => (kc, kc) };
+                    let (a, b) = match &ly.mixer { Mixer::Attn { kc, vc, .. } => (kc, vc), Mixer::Delta { conv, s, .. } => (conv, s), Mixer::Kda { conv, s, .. } => (conv, s), Mixer::Mla { kc, .. } => (kc, kc), Mixer::ShortConv { conv, .. } => (conv, conv) };
                     for (r, &(sl, ..)) in rows.iter().enumerate() { table[(i * bt.rows + r) * 2..][..2].copy_from_slice(&[a[sl].addr(), b[sl].addr()]); }
                 }
                 g.put(&table, &bt.kvt, 0)?;
