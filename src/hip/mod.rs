@@ -1953,7 +1953,7 @@ impl Backend for Gpu {
         // tro[2][4][128]` in attn_prefill_t): the runtime adds it on top of the dynamic request, so it counts
         // against the workgroup limit but must not be part of the launch size (a 64 KiB card then rejects the
         // dispatch as HSA_STATUS_ERROR_INVALID_ALLOCATION).
-        let stat = if self.kv_v_mode >= 4 { 2 * 4 * 128 * 4 } else { 0 };
+        let stat = if crate::cuda::kv_is_turbo(self.kv_v_mode) { 2 * 4 * 128 * 4 } else { 0 };
         anyhow::ensure!(smem as usize + stat <= self.max_smem, "attn_prefill_{hd}: {smem} B dynamic + {stat} B static shared memory, {} allowed", self.max_smem);
         launch!(self, &format!("attn_prefill_{hd}"), cfg((t.div_ceil(64) as u32, nh as u32), 128, smem),
                 q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, qm, mw as i32, sink, win as i32, 0i32);  // no tile skip on HIP
@@ -2181,7 +2181,7 @@ impl Backend for Gpu {
 
     fn kv_store(&self, k: u64, v: u64, kc: u64, vc: u64, n: usize, t: usize, step: u64, hd: usize) -> anyhow::Result<()> {
         anyhow::ensure!((self.kv_k_mode == 0 && self.kv_v_mode == 0) || (hd % 32 == 0 && n % hd == 0), "quantized KV cache: head_dim {hd} is not a multiple of 32");
-        if self.kv_k_mode >= 4 || self.kv_v_mode >= 4 {
+        if crate::cuda::kv_is_turbo(self.kv_k_mode) || crate::cuda::kv_is_turbo(self.kv_v_mode) {
             anyhow::ensure!(hd % 128 == 0, "TurboQuant KV needs head_dim divisible by 128, got {hd}");
             launch!(self, "kv_store_turbo", cfg(((n * t / 128) as u32, 1), 128, 0), k, v, kc, vc, n as i32, (n * t) as i32, step, hd as i32);
         } else {

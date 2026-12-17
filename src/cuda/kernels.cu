@@ -4968,7 +4968,7 @@ extern "C" __global__ void ple_conv(float* r, const float* gated, const float* n
 // Forward declarations so the mode-dispatched templates below parse even when neither side is turbo.
 template<int B> __device__ __forceinline__ int tq_nearest(float v);
 template<int B> __device__ __forceinline__ float tq_centroid(int q);
-#if K_MODE >= 4 || V_MODE >= 4
+#if (K_MODE >= 4 && K_MODE <= 6) || (V_MODE >= 4 && V_MODE <= 6)
 template<int BITS> __device__ __forceinline__ void kv_put_tq(u16* c, size_t e, int hd, float x, float norm, bool active = true);
 #ifndef TQ_KBITS
 #define TQ_KBITS 4
@@ -5103,7 +5103,22 @@ __device__ __forceinline__ float warp_min(float v) {
 // One value into the cache at value offset e. M is this half's cache mode; BITS matters only for turbo modes.
 template <int M, int BITS = TQ_KBITS>
 __device__ __forceinline__ void kv_put(u16* c, size_t e, int hd, float x) {
-    if constexpr (M == 3) {
+    if constexpr (M == 7) {
+        // Ternary: the warp holds one 32-value block; the scale is its mean magnitude.
+        float d = h2f(f2h(warp_sum(fabsf(x)) / 32.0f));
+        float y = d == 0.0f ? 0.0f : x / d;
+        int t = (int)roundf(y);
+        t = t < -1 ? -1 : (t > 1 ? 1 : t);
+        unsigned uq = (unsigned)(t + 1);
+        unsigned packed = uq
+            | (__shfl_xor_sync(0xffffffff, uq, 1) << 2)
+            | (__shfl_xor_sync(0xffffffff, uq, 2) << 4)
+            | (__shfl_xor_sync(0xffffffff, uq, 3) << 6);
+        int w = e % hd;
+        unsigned char* r = (unsigned char*)c + e / hd * (5 * hd / 16);
+        if ((w & 3) == 0) r[w / 4] = (unsigned char)packed;
+        if ((w & 31) == 0) *(u16*)(r + hd / 4 + 2 * (w / 32)) = f2h(d);
+    } else if constexpr (M == 3) {
         u16 mn_h = f2h(warp_min(x));
         float mn = h2f(mn_h), mx = warp_max(x), dr = fmaxf(0.0f, mx - mn) / 3.0f;
         u16 d_h = f2h(dr);
@@ -5149,8 +5164,8 @@ __device__ __forceinline__ void kv_put(u16* c, size_t e, int hd, float x) {
 // Single store entry for both halves: `norm` is each group's L2 norm under turbo modes, ignored otherwise.
 template <int M, int BITS>
 __device__ __forceinline__ void kv_store_one(u16* c, size_t e, int hd, float x, float norm) {
-#if K_MODE >= 4 || V_MODE >= 4
-    if constexpr (M >= 4) kv_put_tq<BITS>(c, e, hd, x, norm);
+#if (K_MODE >= 4 && K_MODE <= 6) || (V_MODE >= 4 && V_MODE <= 6)
+    if constexpr (M >= 4 && M <= 6) kv_put_tq<BITS>(c, e, hd, x, norm);
     else kv_put<M, BITS>(c, e, hd, x);
 #else
     kv_put<M, BITS>(c, e, hd, x);
@@ -5172,7 +5187,7 @@ extern "C" __global__ void kv_store(const float* k, const float* v, u16* kc, u16
 // Defined for every mode combination so the eager kernel loader always finds the symbol.
 extern "C" __global__ void __launch_bounds__(128) kv_store_turbo(const float* k, const float* v, u16* kc, u16* vc,
                                                                   int n, int total, const int* step, int hd) {
-#if K_MODE >= 4 || V_MODE >= 4
+#if (K_MODE >= 4 && K_MODE <= 6) || (V_MODE >= 4 && V_MODE <= 6)
     __shared__ float kq[128], vq[128];
     int t = threadIdx.x;
     size_t e = (size_t)blockIdx.x * 128 + t;
@@ -5180,24 +5195,24 @@ extern "C" __global__ void __launch_bounds__(128) kv_store_turbo(const float* k,
     kq[t] = kv; vq[t] = vv;
     __syncthreads();
     float sk = 1.0f, sv = 1.0f;
-    if constexpr (K_MODE >= 4) sk = sqrtf(block_sum(kq[t] * kq[t]));
-    if constexpr (V_MODE >= 4) sv = sqrtf(block_sum(vq[t] * vq[t]));
-    if constexpr (K_MODE >= 4 || V_MODE >= 4) {
+    if constexpr (K_MODE >= 4 && K_MODE <= 6) sk = sqrtf(block_sum(kq[t] * kq[t]));
+    if constexpr (V_MODE >= 4 && V_MODE <= 6) sv = sqrtf(block_sum(vq[t] * vq[t]));
+    if constexpr ((K_MODE >= 4 && K_MODE <= 6) || (V_MODE >= 4 && V_MODE <= 6)) {
         if (t < 32) {
             float4 a = make_float4(kq[4*t], kq[4*t+1], kq[4*t+2], kq[4*t+3]);
             float4 b = make_float4(vq[4*t], vq[4*t+1], vq[4*t+2], vq[4*t+3]);
-            if constexpr (K_MODE >= 4) tq_wht4(a, t, false);
-            if constexpr (V_MODE >= 4) tq_wht4(b, t, false);
+            if constexpr (K_MODE >= 4 && K_MODE <= 6) tq_wht4(a, t, false);
+            if constexpr (V_MODE >= 4 && V_MODE <= 6) tq_wht4(b, t, false);
             kq[4*t]=a.x; kq[4*t+1]=a.y; kq[4*t+2]=a.z; kq[4*t+3]=a.w;
             vq[4*t]=b.x; vq[4*t+1]=b.y; vq[4*t+2]=b.z; vq[4*t+3]=b.w;
         }
         __syncthreads();
     }
     size_t off = (size_t)step[0] * n + e;
-    if constexpr (K_MODE >= 4) kv_put_tq<TQ_KBITS>(kc, off, hd, kq[t], sk);
+    if constexpr (K_MODE >= 4 && K_MODE <= 6) kv_put_tq<TQ_KBITS>(kc, off, hd, kq[t], sk);
     else kv_store_one<K_MODE, TQ_KBITS>(kc, off, hd, kv, sk);
     __syncthreads();
-    if constexpr (V_MODE >= 4) kv_put_tq<TQ_VBITS>(vc, off, hd, vq[t], sv);
+    if constexpr (V_MODE >= 4 && V_MODE <= 6) kv_put_tq<TQ_VBITS>(vc, off, hd, vq[t], sv);
     else kv_store_one<V_MODE, TQ_VBITS>(vc, off, hd, vv, sv);
 #endif
 }
@@ -5256,7 +5271,7 @@ extern "C" __global__ void rms_norm_rope(const float* x, int x_stride, const flo
     if (kvt) { kc = (u16*)kvt[2 * tok]; vc = (u16*)kvt[2 * tok + 1]; }
     const float* vr = v + (size_t)b * n;
     size_t e = ((size_t)pos * per + b % per) * n;
-#if K_MODE >= 4 || V_MODE >= 4
+#if (K_MODE >= 4 && K_MODE <= 6) || (V_MODE >= 4 && V_MODE <= 6)
     // The general-engine attention kernels rotate Q with the same WHT, so the cached K/V must be rotated too.
     // Stage one head in shared memory, rotate each 128-value group with one warp, then quantize with a norm
     // per group. All 256 threads take part in the reductions: at n = 128 the upper half wraps onto the same
@@ -5267,12 +5282,12 @@ extern "C" __global__ void rms_norm_rope(const float* x, int x_stride, const flo
     if (threadIdx.x < 32) {
         for (int gi = 0; gi < n / 128; gi++) {
             int base = gi * 128 + 4 * threadIdx.x;
-            if constexpr (K_MODE >= 4) {
+            if constexpr (K_MODE >= 4 && K_MODE <= 6) {
                 float4 q = make_float4(tqk[base], tqk[base + 1], tqk[base + 2], tqk[base + 3]);
                 tq_wht4(q, threadIdx.x, false);
                 tqk[base] = q.x; tqk[base + 1] = q.y; tqk[base + 2] = q.z; tqk[base + 3] = q.w;
             }
-            if constexpr (V_MODE >= 4) {
+            if constexpr (V_MODE >= 4 && V_MODE <= 6) {
                 float4 q = make_float4(tqv[base], tqv[base + 1], tqv[base + 2], tqv[base + 3]);
                 tq_wht4(q, threadIdx.x, false);
                 tqv[base] = q.x; tqv[base + 1] = q.y; tqv[base + 2] = q.z; tqv[base + 3] = q.w;
@@ -5288,8 +5303,8 @@ extern "C" __global__ void rms_norm_rope(const float* x, int x_stride, const flo
             int g = j >> 7;
             float xk = tqk[j], xv = tqv[j];
             float nk = 1.0f, nv = 1.0f;
-            if constexpr (K_MODE >= 4) nk = sqrtf(tq_group_sum(xk * xk, g));
-            if constexpr (V_MODE >= 4) nv = sqrtf(tq_group_sum(xv * xv, g));
+            if constexpr (K_MODE >= 4 && K_MODE <= 6) nk = sqrtf(tq_group_sum(xk * xk, g));
+            if constexpr (V_MODE >= 4 && V_MODE <= 6) nv = sqrtf(tq_group_sum(xv * xv, g));
             kv_store_one<K_MODE, TQ_KBITS>(kc, e + j, n, xk, nk);
             kv_store_one<V_MODE, TQ_VBITS>(vc, e + j, n, xv, nv);
         }
@@ -5319,7 +5334,7 @@ template <int PER> __device__ __forceinline__ void ldh_raw(const u16* p, unsigne
 }
 // PER consecutive cache values from value offset off (off a multiple of PER, PER <= 32) as f16 words, like ldh_raw.
 template <int M, int PER, int BITS = TQ_KBITS> __device__ __forceinline__ void ldkv(const u16* c, size_t off, int hd, unsigned* o) {
-    if constexpr (M >= 4) {
+    if constexpr (M >= 4 && M <= 6) {
         // Dequantize to the rotated domain; Q is rotated in attention, so no inverse here.
         int we = off % hd;
         if constexpr (BITS == 3) {
@@ -5339,6 +5354,17 @@ template <int M, int PER, int BITS = TQ_KBITS> __device__ __forceinline__ void l
                 int q0 = b & 15, q1 = b >> 4;
                 o[i] = (unsigned)f2h(tq_centroid<BITS>(q0) * norm) | ((unsigned)f2h(tq_centroid<BITS>(q1) * norm) << 16);
             }
+        }
+    } else if constexpr (M == 7) {
+        int w = off % hd;
+        const unsigned char* r = (const unsigned char*)c + off / hd * (5 * hd / 16);
+        float d = h2f(*(const u16*)(r + hd / 4 + 2 * (w / 32)));
+        for (int i = 0; i < PER / 2; i++) {
+            int wa = w + 2 * i;
+            unsigned b = r[wa / 4];
+            int q0 = (int)((b >> (2 * (wa & 3))) & 3) - 1;
+            int q1 = (int)((b >> (2 * ((wa + 1) & 3))) & 3) - 1;
+            o[i] = (unsigned)f2h((float)q0 * d) | ((unsigned)f2h((float)q1 * d) << 16);
         }
     } else if constexpr (M == 3) {
         int w = off % hd;
@@ -5446,7 +5472,7 @@ __device__ __forceinline__ float rh(float x) { return h2f(f2h(x)); }
 
 // Scalar KV element load matching GLSL ldkv(): value w (0 <= w < hd) of cache row `row`, hd values a row.
 template <int M, int BITS = TQ_KBITS> __device__ __forceinline__ float ldkv1_at(const u16* c, size_t row, unsigned w, int hd) {
-    if constexpr (M >= 4) {
+    if constexpr (M >= 4 && M <= 6) {
         if constexpr (BITS == 3) {
             const unsigned char* r = (const unsigned char*)c + row * (3 * hd / 8 + 2 * ((hd + 127) / 128));
             float norm = h2f(*(const u16*)(r + 3 * hd / 8 + 2 * (w >> 7)));
@@ -5459,6 +5485,12 @@ template <int M, int BITS = TQ_KBITS> __device__ __forceinline__ float ldkv1_at(
             int q = (w & 1) == 0 ? (int)(b & 15u) : (int)(b >> 4);
             return rh(tq_centroid<BITS>(q) * norm);
         }
+    } else if constexpr (M == 7) {
+        const unsigned char* r = (const unsigned char*)c + row * (5 * hd / 16);
+        unsigned b = r[w / 4];
+        float d = h2f(*(const u16*)(r + hd / 4 + 2 * (w / 32)));
+        int q = (int)((b >> (2 * (w & 3))) & 3) - 1;
+        return rh((float)q * d);
     } else if constexpr (M == 3) {
         const unsigned char* r = (const unsigned char*)c + row * (3 * hd / 8);
         unsigned b = r[w / 4];
@@ -5489,7 +5521,7 @@ template <int M, int BITS = TQ_KBITS> __device__ __forceinline__ float ldkv1(con
 }
 
 // One block of 128 per (row, tok) of w values (w at most 128, w % 32 == 0 when a side is quantized and dst != 0).
-#if K_MODE >= 4 || V_MODE >= 4
+#if (K_MODE >= 4 && K_MODE <= 6) || (V_MODE >= 4 && V_MODE <= 6)
 template <int BITS> __device__ __forceinline__ void ink_tq_store(u16* dst, size_t dat, int t, int w, float v, float* tq, float norm, bool active) {
     tq[t] = v;
     __syncthreads();
@@ -5511,7 +5543,7 @@ template <int BITS> __device__ __forceinline__ void ink_tq_store(u16* dst, size_
 #endif
 extern "C" __global__ void ink_clip(float* x, const float* scale, int w, float thr, float eps, float mul, u16* dst,
                                      int dst_at0, int dst_ring, int pos0, float log_alpha, float log_floor, const int* pos_ptr) {
-#if K_MODE >= 4 || V_MODE >= 4
+#if (K_MODE >= 4 && K_MODE <= 6) || (V_MODE >= 4 && V_MODE <= 6)
     __shared__ float tq[128];
 #endif
     int t = threadIdx.x, row = blockIdx.x, tok = blockIdx.y, rows = gridDim.x;
@@ -5532,13 +5564,13 @@ extern "C" __global__ void ink_clip(float* x, const float* scale, int w, float t
         // thr > 0 selects the K clip, otherwise the V clip; each half has its own cache mode.
         // Turbo lanes past w still join the group reduction (it has block barriers) but write nothing.
         if (thr > 0.f) {
-#if K_MODE >= 4
+#if K_MODE >= 4 && K_MODE <= 6
             ink_tq_store<TQ_KBITS>(dst, dat, t, w, v, tq, sqrtf(ss) * f, active);
 #else
             if (active) kv_store_one<K_MODE, TQ_KBITS>(dst, dat, w, v, 1.0f);
 #endif
         } else {
-#if V_MODE >= 4
+#if V_MODE >= 4 && V_MODE <= 6
             ink_tq_store<TQ_VBITS>(dst, dat, t, w, v, tq, sqrtf(ss) * f, active);
 #else
             if (active) kv_store_one<V_MODE, TQ_VBITS>(dst, dat, w, v, 1.0f);
@@ -5562,7 +5594,7 @@ __device__ __forceinline__ void ink_attn_scalar(const float* q, const float* r, 
     int i0 = blockIdx.y * 64, n = i0 < rows ? min(64, rows - i0) : 0;
     if (t < hd) qs[t] = q[h * hd + t];
     __syncthreads();
-#if K_MODE >= 4
+#if K_MODE >= 4 && K_MODE <= 6
     // Rotate Q into the KV domain; the scores below are <R q, R k> = <q, k>.
     for (int g = 0; g < hd / 128; g++) {
         int base = g * 128 + 4 * t;
@@ -5600,7 +5632,7 @@ __device__ __forceinline__ void ink_attn_scalar(const float* q, const float* r, 
     acc[t] = a;
     __syncthreads();
     float* o = sc + ((size_t)h * gridDim.y + blockIdx.y) * (hd + 2);
-#if V_MODE >= 4
+#if V_MODE >= 4 && V_MODE <= 6
     if (t < hd) {
         float s = 0.f;
         for (int p = 0; p < parts; p++) s += acc[p * hd + t];
@@ -6114,13 +6146,13 @@ __device__ void ink_attn_prefill_t(const float* q, const float* r, const float* 
     // The legacy cache uses main's strided lane + 32*j layout for every head size. Only a TurboQuant half uses the
     // contiguous four-dims-per-lane layout its WHT sign diagonals are defined on (one group per 128 dims).
     // K and V are indexed independently so a mixed cache keeps the f16 half bit-identical to main.
-#if K_MODE >= 4
+#if K_MODE >= 4 && K_MODE <= 6
     // A 64-wide WHT group gives each lane two dims; a 128-wide group gives it four.
     auto kidx = [&](int j) { if constexpr (PER == 2) return 2 * lane + (j & 1); else return (j >> 2) * 128 + 4 * lane + (j & 3); };
 #else
     auto kidx = [&](int j) { return lane + 32 * j; };
 #endif
-#if V_MODE >= 4
+#if V_MODE >= 4 && V_MODE <= 6
     auto vidx = [&](int j) { if constexpr (PER == 2) return 2 * lane + (j & 1); else return (j >> 2) * 128 + 4 * lane + (j & 3); };
 #else
     auto vidx = [&](int j) { return lane + 32 * j; };
@@ -6129,7 +6161,7 @@ __device__ void ink_attn_prefill_t(const float* q, const float* r, const float* 
         qv[j] = q[((size_t)t * nh + h) * HD + kidx(j)] * scale;
         acc[j] = 0.f;
     }
-#if K_MODE >= 4
+#if K_MODE >= 4 && K_MODE <= 6
     for (int g = 0; g < PER / 4; g++) {
         float4 v = {qv[4*g], qv[4*g+1], qv[4*g+2], qv[4*g+3]};
         tq_wht4(v, lane, false);
@@ -6171,7 +6203,7 @@ __device__ void ink_attn_prefill_t(const float* q, const float* r, const float* 
     float inv = 1.f / l;
     float ov[PER];
     for (int j = 0; j < PER; j++) ov[j] = acc[j] * inv;
-#if V_MODE >= 4
+#if V_MODE >= 4 && V_MODE <= 6
     for (int g = 0; g < PER / 4; g++) {
         float4 v = {ov[4*g], ov[4*g+1], ov[4*g+2], ov[4*g+3]};
         tq_wht4(v, lane, true);
@@ -6959,7 +6991,7 @@ __device__ void attn_decode_t(const float* q, const u16* kc, const u16* vc, floa
     __shared__ float ss[G][C], sc[G], sm[G], sl[G];
     int h0 = bx * G, g = h0 / (nh / nkv), w = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
     for (int i = threadIdx.x; i < G * hd; i += blockDim.x) sq[i] = q[h0 * hd + i];
-#if K_MODE >= 4
+#if K_MODE >= 4 && K_MODE <= 6
     __syncthreads();
     if (w == 0) {
         for (int i = 0; i < G; i++) {
@@ -7165,7 +7197,7 @@ extern "C" __global__ void attn_merge(const float* part, const float* qg, float*
     if (step[0] + 1 < gq_min) ns = ns1;  // attn_decode ran, not attn_decode_gqa
     const float* pp = part + (size_t)h * ns * (hd + 2);
     __shared__ float ws[256];  // split max, then split weight (ns <= blockDim.x <= 256)
-#if V_MODE >= 4
+#if V_MODE >= 4 && V_MODE <= 6
     __shared__ float ro[512];  // ungated attention output in the rotated domain (hd <= 512)
 #endif
     if (threadIdx.x < ns) ws[threadIdx.x] = pp[threadIdx.x * (hd + 2) + hd];
@@ -7182,7 +7214,7 @@ extern "C" __global__ void attn_merge(const float* part, const float* qg, float*
         float o = 0.0f;
         for (int s = 0; s < ns; s++) o += pp[s * (hd + 2) + d] * ws[s];
         o = o / L;
-#if V_MODE >= 4
+#if V_MODE >= 4 && V_MODE <= 6
         ro[d] = o;  // keep the ungated value: inverse WHT must run before the Q gate
 #else
         // Match main exactly: apply the Q gate before both the output write and the int8 copy.
@@ -7196,7 +7228,7 @@ extern "C" __global__ void attn_merge(const float* part, const float* qg, float*
         }
 #endif
     }
-#if V_MODE >= 4
+#if V_MODE >= 4 && V_MODE <= 6
     __syncthreads();
     for (int g = 0; g < hd / 128; g++) {
         int base = g * 128 + 4 * threadIdx.x;
@@ -8205,7 +8237,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
                                                const float* sink, int win, int ts) {
     constexpr int PQ = HD + 8;
     constexpr int FA_BKL = FA_BK_FOR(HD);
-#if V_MODE >= 4
+#if V_MODE >= 4 && V_MODE <= 6
     // query half x warp x 128 dims: one WHT group per warp, reused across its eight rows.
     __shared__ float tro[2][4][128];
 #endif
@@ -8231,7 +8263,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
     for (int i = tid; i < FA_BQ * HD / 4; i += 128) {
         int r = i / (HD / 4), c = (i % (HD / 4)) * 4;
         float4 v = q0 + r < T ? *(const float4*)(q + (size_t)(q0 + r) * nh * HD + h * HD + c) : make_float4(0.f, 0.f, 0.f, 0.f);
-#if K_MODE >= 4
+#if K_MODE >= 4 && K_MODE <= 6
         tq_wht4(v, (c >> 2) & 31, false);  // lane owns 4 dims of one 128-value WHT group (group = (c >> 2) >> 5)
 #endif
         *(uint2*)(qs + r * PQ + c) = make_uint2(h2pack(v.x * scale, v.y * scale), h2pack(v.z * scale, v.w * scale));
@@ -8239,7 +8271,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
     int last = pos0 + min(q0 + FA_BQ, T) - 1;  // last key any query of the tile sees
     int qp[2] = {pos0 + q0 + warp * 16 + g, pos0 + q0 + warp * 16 + g + 8};
     float o[HD / 8][4] = {}, m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
-#if V_MODE >= 4
+#if V_MODE >= 4 && V_MODE <= 6
     float invr[2] = {1.f, 1.f};
 #endif
 #if __CUDA_ARCH__ < 800 && GEMM_TC
@@ -8727,7 +8759,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
         float sc = m[r] == -INFINITY ? 0.0f : expf(m[r] - M);
         float den = l[r] * sc + (sk == -INFINITY ? 0.0f : expf(sk - M));
         float inv = den > 0.0f ? sc / den : 0.0f;
-#if V_MODE >= 4
+#if V_MODE >= 4 && V_MODE <= 6
         invr[r] = inv;  // store after each 128-value group is rotated below
 #else
 #pragma unroll
@@ -8738,7 +8770,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
             }
 #endif
     }
-#if V_MODE >= 4
+#if V_MODE >= 4 && V_MODE <= 6
     // Every warp rotates one of its own query rows at a time, so all four warps work in parallel. tro is indexed by
     // warp, not by the four-lane group that produced the values: the four lanes g == gi own the row's 128 dims.
     // Two barriers per WHT group instead of three per (warp, row, group, half): 17 at head_dim 128, 34 at 256.

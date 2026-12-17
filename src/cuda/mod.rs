@@ -251,13 +251,14 @@ unsafe impl Send for Graph {}
 pub fn llama_numerics() -> bool { std::env::var_os("STRATA_LLAMA_NUMERICS").is_some() }
 
 /// Independent per-side cache modes: `0 = f16`, `1 = q8`, `2 = q4`, `3 = q2`,
-/// `4 = turbo4`, `5 = turbo3`, `6 = turbo2`. The K and V halves may differ.
+/// `4 = turbo4`, `5 = turbo3`, `6 = turbo2`, `7 = ternary`. The K and V halves may differ.
 fn parse_kv_mode(s: &str) -> u32 {
     match s {
         "q2" => 3, "q4" => 2, "q8" => 1,
         "turbo4" | "turboquant" | "4" => 4,
         "turbo3" | "3" => 5,
         "turbo2" | "2" => 6,
+        "ternary" => 7,
         _ => 0,
     }
 }
@@ -295,6 +296,9 @@ pub fn kv_mode() -> u32 {
 /// TurboQuant bits of a cache side in mode `m` (turbo3 = 5, turbo2 = 6, else 4).
 pub(crate) fn tq_bits(m: u32) -> u32 { match m { 5 => 3, 6 => 2, _ => 4 } }
 
+/// Whether mode `m` is a TurboQuant cache side (4/5/6); 7 is ternary, not turbo.
+pub(crate) fn kv_is_turbo(m: u32) -> bool { (4..=6).contains(&m) }
+
 /// u16 words a cache buffer of `n` values at head width `hd` occupies in mode `m`.
 /// Mode 5 (turbo3) stores 3*hd/8 code+sign bytes plus one 2-byte fp16 norm per started 128-value group per head.
 pub(crate) fn kv_mode_words(m: u32, n: usize, hd: usize) -> usize {
@@ -306,6 +310,7 @@ pub(crate) fn kv_mode_words(m: u32, n: usize, hd: usize) -> usize {
             3 * n / 16 + (n / hd) * hd.div_ceil(128)
         }
         3 => n * 3 / 16,
+        7 => n * 5 / 32,
         _ => n,
     }
 }
@@ -447,9 +452,11 @@ pub(crate) fn attn_prefill_gather_fits(nh: usize, nkv: usize, hd: usize) -> bool
     hd == 256 && nkv > 0 && nh % nkv == 0 && matches!(nh / nkv, 1 | 2 | 4 | 8 | 12 | 16)
 }
 
-/// Whether `attn_prefill_gather` reads a cache of these K/V modes: f16, q8, q4 and q2 (0 to 3) as stored. The turbo
+/// Whether `attn_prefill_gather` reads a cache of these K/V modes: f16, q8, q4, q2 and ternary as stored. The turbo
 /// modes (4 to 6) hold rotated rows that attention meets with a rotated Q, which the gather does not do.
-pub(crate) fn attn_prefill_gather_reads_kv(k_mode: u32, v_mode: u32) -> bool { k_mode < 4 && v_mode < 4 }
+pub(crate) fn attn_prefill_gather_reads_kv(k_mode: u32, v_mode: u32) -> bool {
+    !kv_is_turbo(k_mode) && !kv_is_turbo(v_mode)
+}
 
 fn cuda_qsa_gather_threshold(value: Option<&str>, supported_kv: bool) -> Option<usize> {
     let min = value?.trim().parse::<usize>().ok()?;
@@ -2650,7 +2657,7 @@ impl Backend for Gpu {
     fn kv_store(&self, k: u64, v: u64, kc: u64, vc: u64, n: usize, t: usize, step: u64, hd: usize) -> anyhow::Result<()> {
         // q8/q4: each warp quantizes one 32-value block of one row.
         anyhow::ensure!((self.kv_k_mode == 0 && self.kv_v_mode == 0) || (hd % 32 == 0 && n % hd == 0), "quantized KV cache: head_dim {hd} is not a multiple of 32");
-        if self.kv_k_mode >= 4 || self.kv_v_mode >= 4 {
+        if kv_is_turbo(self.kv_k_mode) || kv_is_turbo(self.kv_v_mode) {
             anyhow::ensure!(hd % 128 == 0, "TurboQuant KV needs head_dim divisible by 128, got {hd}");
             launch!(self, "kv_store_turbo", cfg(((n * t / 128) as u32, 1), 128, 0),
                 k, v, kc, vc, n as i32, (n * t) as i32, step, hd as i32);
@@ -2900,9 +2907,12 @@ mod tests {
     /// The gather takes the caches it reads as stored and leaves every turbo mode (rotated rows) to the tile sweep.
     #[test]
     fn gather_gate_leaves_turbo_kv_to_the_sweep() {
-        for (k, v) in [(0, 0), (1, 1), (2, 2), (3, 3), (1, 0)] { assert!(super::attn_prefill_gather_reads_kv(k, v), "{k}/{v}"); }
-        for (k, v) in [(4, 4), (5, 5), (6, 6), (4, 5), (4, 6), (0, 4), (4, 0)] { assert!(!super::attn_prefill_gather_reads_kv(k, v), "{k}/{v}"); }
+        for (k, v) in [(0, 0), (1, 1), (2, 2), (3, 3), (1, 0), (2, 7), (7, 7), (0, 7)] { assert!(super::attn_prefill_gather_reads_kv(k, v), "{k}/{v}"); }
+        for (k, v) in [(4, 4), (5, 5), (6, 6), (4, 5), (4, 6), (0, 4), (4, 0), (7, 4)] { assert!(!super::attn_prefill_gather_reads_kv(k, v), "{k}/{v}"); }
         for name in ["turbo4", "turbo3", "turbo2"] { assert!(!super::attn_prefill_gather_reads_kv(super::parse_kv_mode(name), super::parse_kv_mode(name)), "{name}"); }
+        assert!(super::attn_prefill_gather_reads_kv(super::parse_kv_mode("q4"), super::parse_kv_mode("ternary")), "q4-ternary");
+        for name in ["turbo4", "turbo3", "turbo2"] { assert!(super::kv_is_turbo(super::parse_kv_mode(name)), "{name}"); }
+        assert!(!super::kv_is_turbo(super::parse_kv_mode("ternary")), "ternary is not turbo");
     }
 
     #[test]

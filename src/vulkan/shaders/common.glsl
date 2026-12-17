@@ -132,6 +132,20 @@ layout(constant_id = 16) const uint VKV_MODE = 0u;  // V cache: same encoding
 // Store x at value offset e; with quantized KV the 32 lanes of the subgroup hold one 32-value block.
 void kv_put(U16 c, uint e, uint hd, float x, uint mode) {
     if (mode == 0u) { c.v[e] = uint16_t(f2h(x)); return; }
+    if (mode == 7u) {
+        uint w = e % hd, r = e / hd * (5u * hd / 16u);
+        float d = uint16BitsToHalf(f2h(warp_sum(abs(x)) / 32.0));
+        float y = d == 0.0 ? 0.0 : rcp_d(x, d), qf = trunc(y);
+        if (abs(y - qf) >= 0.5) qf += sign(y);
+        uint uq = uint(clamp(int(qf), -1, 1) + 1);
+        uint packed = uq
+            | (subgroupShuffleXor(uq, 1u) << 2)
+            | (subgroupShuffleXor(uq, 2u) << 4)
+            | (subgroupShuffleXor(uq, 3u) << 6);
+        if ((w & 3u) == 0u) U8(uint64_t(c)).v[r + w / 4u] = uint8_t(packed);
+        if ((w & 31u) == 0u) c.v[(r + hd / 4u) / 2u + w / 32u] = uint16_t(f2h(d));
+        return;
+    }
     if (mode == 3u) {
         uint16_t mnh = uint16_t(f2h(warp_min(x)));
         float mn = float(uint16BitsToHalf(mnh)), mx = warp_max(x);
@@ -171,6 +185,12 @@ void kv_put(U16 c, uint e, uint hd, float x, uint mode) {
 // The cache value at offset off. q8/q4/q2: dequantized and rounded once to f16, as ldkv in kernels.cu.
 float ldkv(U16 c, uint off, uint hd, uint mode) {
     if (mode == 0u) return float(uint16BitsToHalf(c.v[off]));
+    if (mode == 7u) {
+        uint w = off % hd, r = off / hd * (5u * hd / 16u), b = uint(U8(uint64_t(c)).v[r + w / 4u]);
+        float d = unpackHalf2x16(uint(c.v[(r + hd / 4u) / 2u + w / 32u])).x;
+        uint q = (b >> (2u * (w & 3u))) & 3u;
+        return rh(float(int(q) - 1) * d);
+    }
     if (mode == 3u) {
         uint w = off % hd, r = off / hd * (3u * hd / 8u), b = uint(U8(uint64_t(c)).v[r + w / 4u]);
         float d = unpackHalf2x16(uint(c.v[(r + hd / 4u) / 2u + w / 32u])).x;
@@ -190,6 +210,12 @@ float ldkv(U16 c, uint off, uint hd, uint mode) {
 }
 // q8/q4/q2 values off and off + 1 (off even) as one f16 pair word, from one load and one scale(+min).
 uint ldkv2(U16 c, uint off, uint hd, uint mode) {
+    if (mode == 7u) {
+        uint w = off % hd, r = off / hd * (5u * hd / 16u), b = uint(U8(uint64_t(c)).v[r + w / 4u]);
+        float d = unpackHalf2x16(uint(c.v[(r + hd / 4u) / 2u + w / 32u])).x;
+        uint q0 = (b >> (2u * (w & 3u))) & 3u, q1 = (b >> (2u * ((w + 1u) & 3u))) & 3u;
+        return packHalf2x16(vec2(rh(float(int(q0) - 1) * d), rh(float(int(q1) - 1) * d)));
+    }
     if (mode == 3u) {
         uint w = off % hd, r = off / hd * (3u * hd / 8u), b = uint(U8(uint64_t(c)).v[r + w / 4u]);
         uint s = (b >> (2u * (w & 2u))) & 15u;
@@ -208,6 +234,7 @@ uint ldkv2(U16 c, uint off, uint hd, uint mode) {
 }
 // q8/q4/q2 values off .. off + 3 (off % 4 == 0) as two f16 pair words using packed FP16 arithmetic.
 uvec2 ldkv4(U16 c, uint off, uint hd, uint mode) {
+    if (mode == 7u) return uvec2(ldkv2(c, off, hd, 7u), ldkv2(c, off + 2u, hd, 7u));
     if (mode == 3u) {
         uint w = off % hd, r = off / hd * (3u * hd / 8u), b = uint(U8(uint64_t(c)).v[r + w / 4u]);
         precise f16vec2 d2 = f16vec2(uint16BitsToHalf(c.v[(r + hd / 4u) / 2u + w / 32u]));
@@ -345,7 +372,7 @@ void quant_x(F32 x, uint xo, uint n, F32 w, float sc, F32 u, U32 q, uint qo, F32
 
 // Mode-dispatched entry points. The *_k / *_v wrappers keep the non-turbo half bit-identical in mixed layouts.
 void kv_put_ex(U16 c, uint e, uint hd, float x, float norm, bool valid, uint mode, uint bits) {
-    if (mode >= 4u) { tq_put(c, e, hd, x, norm, valid, bits, gl_LocalInvocationID.x >> 7u); return; }
+    if (mode >= 4u && mode <= 6u) { tq_put(c, e, hd, x, norm, valid, bits, gl_LocalInvocationID.x >> 7u); return; }
     if (!valid) return;
     kv_put(c, e, hd, x, mode);
 }
@@ -355,9 +382,9 @@ void kv_put_tq_which(U16 c, uint e, uint hd, float x, float norm, bool valid, ui
     uint m = which == 0u ? KV_MODE : VKV_MODE, b = which == 0u ? TQ_KBITS : TQ_VBITS;
     kv_put_ex(c, e, hd, x, norm, valid, m, b);
 }
-float ldkv_k(U16 c, uint off, uint hd) { return KV_MODE >= 4u ? tq_ldkv(c, off, hd, TQ_KBITS) : ldkv(c, off, hd, KV_MODE); }
-float ldkv_v(U16 c, uint off, uint hd) { return VKV_MODE >= 4u ? tq_ldkv(c, off, hd, TQ_VBITS) : ldkv(c, off, hd, VKV_MODE); }
-uint ldkv2_k(U16 c, uint off, uint hd) { return KV_MODE >= 4u ? tq_ldkv2(c, off, hd, TQ_KBITS) : ldkv2(c, off, hd, KV_MODE); }
-uint ldkv2_v(U16 c, uint off, uint hd) { return VKV_MODE >= 4u ? tq_ldkv2(c, off, hd, TQ_VBITS) : ldkv2(c, off, hd, VKV_MODE); }
-uvec2 ldkv4_k(U16 c, uint off, uint hd) { return KV_MODE >= 4u ? tq_ldkv4(c, off, hd, TQ_KBITS) : ldkv4(c, off, hd, KV_MODE); }
-uvec2 ldkv4_v(U16 c, uint off, uint hd) { return VKV_MODE >= 4u ? tq_ldkv4(c, off, hd, TQ_VBITS) : ldkv4(c, off, hd, VKV_MODE); }
+float ldkv_k(U16 c, uint off, uint hd) { return TQ_K ? tq_ldkv(c, off, hd, TQ_KBITS) : ldkv(c, off, hd, KV_MODE); }
+float ldkv_v(U16 c, uint off, uint hd) { return TQ_V ? tq_ldkv(c, off, hd, TQ_VBITS) : ldkv(c, off, hd, VKV_MODE); }
+uint ldkv2_k(U16 c, uint off, uint hd) { return TQ_K ? tq_ldkv2(c, off, hd, TQ_KBITS) : ldkv2(c, off, hd, KV_MODE); }
+uint ldkv2_v(U16 c, uint off, uint hd) { return TQ_V ? tq_ldkv2(c, off, hd, TQ_VBITS) : ldkv2(c, off, hd, VKV_MODE); }
+uvec2 ldkv4_k(U16 c, uint off, uint hd) { return TQ_K ? tq_ldkv4(c, off, hd, TQ_KBITS) : ldkv4(c, off, hd, KV_MODE); }
+uvec2 ldkv4_v(U16 c, uint off, uint hd) { return TQ_V ? tq_ldkv4(c, off, hd, TQ_VBITS) : ldkv4(c, off, hd, VKV_MODE); }
