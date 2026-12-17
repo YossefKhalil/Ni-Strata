@@ -352,6 +352,9 @@ pub struct ModelConfig {
     pub sc_kernel: usize,
     /// LFM3 sliding-attention RoPE base (`rope.freq_base_swa`; 0 = use `rope_base`).
     pub rope_base_swa: f32,
+    /// LFM3 full-attention rotated pairs (32 of 64; the tail pairs stay unrotated, as the GGUF
+    /// `rope_freqs.weight` factors encode: 32 ones then 1e30 sentinels). 0 elsewhere.
+    pub rope_pairs_full: usize,
     /// The rotation of the routed experts' inputs (Gyro files), if the file asks for one.
     pub hadamard: Option<Hadamard>,
     /// Sliding-window width for the layers flagged in `swa` (0 = all layers are dense).
@@ -585,6 +588,7 @@ impl ModelConfig {
             kda_lower_bound: f("kda.gate_lower_bound").unwrap_or(-5.0),
             sc_kernel: opt("shortconv.l_cache"),
             rope_base_swa: f("rope.freq_base_swa").unwrap_or(0.0),
+            rope_pairs_full: if arch == "lfm3" { 32 } else { 0 },
             hadamard: Hadamard::from_gguf(g)?,
             n_swa,
             swa,
@@ -623,6 +627,7 @@ impl ModelConfig {
             anyhow::ensure!(c.n_rot == c.head_dim && c.head_dim == 128, "lfm3: full rotary at head_dim 128 required");
             anyhow::ensure!((0..c.n_layer).all(|il| !c.swa[il] || c.layers[il] == LayerKind::Attn), "lfm3: sliding-window layers must be attention");
             anyhow::ensure!(!c.swa.contains(&true) || c.rope_base_swa > 0.0, "lfm3: rope.freq_base_swa missing for the sliding-window layers");
+            anyhow::ensure!(c.rope_pairs_full > 0 && 2 * c.rope_pairs_full < c.n_rot, "lfm3: rope_pairs_full {} is not a partial rotation of n_rot {}", c.rope_pairs_full, c.n_rot);
             anyhow::ensure!(c.n_expert == 0, "lfm3: dense FFN required");
         }
         Ok(c)

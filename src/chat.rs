@@ -406,7 +406,7 @@ fn render_ling(msgs: &[Msg], tools: &[Json], think: bool, generate: bool) -> Str
 /// template starts with the BOS piece and (with `add_bos_token` off) this renderer owns it.
 fn render_lfm3(msgs: &[Msg], tools: &[Json], think: bool, preserve: bool, generate: bool) -> String {
     let mut s = String::from("<|startoftext|>");
-    let (sys, start) = if msgs.first().is_some_and(|m| m.role == "system") { (&msgs[0].content.as_str(), 1) } else { ("", 0) };
+    let (sys, start) = if msgs.first().is_some_and(|m| m.role == "system") { (msgs[0].content.as_str(), 1) } else { ("", 0) };
     if !tools.is_empty() {
         s += "<|im_start|>system\n";
         if !sys.is_empty() { s += sys; s += "\n\n"; }

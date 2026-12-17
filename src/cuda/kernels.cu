@@ -7443,6 +7443,21 @@ extern "C" __global__ void kda_step(const float* y, float* s, const float* beta,
     o[h * dk + i] = op[i];
 }
 
+// Partial NEOX RoPE in place (LFM3 full-attention layers): only the first `pairs` rotate-half pairs of
+// each row turn, by pos * base^(-p / (n_rot / 2)); the tail pairs keep their normed values. One block a
+// row, one thread a pair; `step` holds (pos, seq) pairs, token = row / per (ling_rope's pos rule).
+extern "C" __global__ void rope_partial(float* x, int stride, int rows, int per, int n_rot, int pairs, const int* step, float base) {
+    int row = blockIdx.x, p = threadIdx.x;
+    if (row >= rows || p >= pairs) return;
+    int pos = step[0] + row / per;
+    double theta = (double)pos * pow((double)base, -2.0 * p / n_rot);
+    float sn = (float)sin(theta), cs = (float)cos(theta);
+    float* v = x + (size_t)row * stride + p;
+    float av = v[0], bv = v[n_rot / 2];
+    v[0] = av * cs - bv * sn;
+    v[n_rot / 2] = av * sn + bv * cs;
+}
+
 // Adjacent-pair RoPE (Ling MLA): dims off..off+n_rot of each row, pairs (2p, 2p+1), block = n_rot/2 threads.
 extern "C" __global__ void ling_rope(float* x, int stride, int per, int off, int n_rot, const int* step, float base) {
     int row = blockIdx.x, p = threadIdx.x;

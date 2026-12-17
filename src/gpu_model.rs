@@ -5476,12 +5476,18 @@ impl<'a> GpuModel<'a> {
                     } else {
                         g.batch(&mut || { mv2(q, k, "qg", "kraw")?; mv(v, "h", ne, "v", kv)?; mv(gate, "h", ne, "qkv", nh) })?;
                     }
-                    if use_rope {
+                    // Full layers rotate only the first `rope_pairs_full` pairs (partial RoPE); SWA layers all.
+                    let pairs = if c.swa.get(il).copied().unwrap_or(false) { c.n_rot / 2 } else { c.rope_pairs_full };
+                    if use_rope && 2 * pairs >= c.n_rot {
                         g.rms_norm_rope_qk(p("qg"), hd, qn.ptr, p("q"), nt * nh, nh, p("kraw"), kn.ptr, p("k"), nt * nkv, nkv,
                                            hd, eps, c.n_rot, step, base, p("v"), kc[self.cur].addr(), vc[self.cur].addr())?;
                     } else {
                         g.rms_norm(p("qg"), hd, qn.ptr, p("q"), hd, hd, nt * nh, eps)?;
                         g.rms_norm(p("kraw"), hd, kn.ptr, p("k"), hd, hd, nt * nkv, eps)?;
+                        if use_rope {
+                            g.rope_partial(p("q"), hd, nt * nh, nh, c.n_rot, pairs, step, base)?;
+                            g.rope_partial(p("k"), hd, nt * nkv, nkv, c.n_rot, pairs, step, base)?;
+                        }
                         g.kv_store(p("k"), p("v"), kc[self.cur].addr(), vc[self.cur].addr(), kv, nt, step, hd)?;
                     }
                     if kv_only { return Ok(0) }

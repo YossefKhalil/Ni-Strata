@@ -1071,10 +1071,16 @@ impl GpuModel<'_> {
                     g.gemm_dense(k, t, hm, ne, kraw, kv, SAME_X | bf)?;
                     g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X | bf)?;
                     g.gemm_dense(gate, t, hm, ne, at(l.e), nh, SAME_X | bf)?;
+                    // Full layers rotate only the first `rope_pairs_full` pairs (partial RoPE); SWA layers all.
+                    let pairs = if win > 0 { c.n_rot / 2 } else { c.rope_pairs_full };
+                    let rope_p = |x: u64, rows: usize, per: usize| -> anyhow::Result<()> {
+                        if 2 * pairs >= c.n_rot { g.rope_neox(x, hd, rows, per, c.n_rot, rope, base) }
+                        else { g.rope_partial(x, hd, rows, per, c.n_rot, pairs, rope, base) }
+                    };
                     g.rms_norm(at(l.a), hd, qn.ptr, at(l.b), hd, hd, t * nh, eps)?;
-                    g.rope_neox(at(l.b), hd, t * nh, nh, c.n_rot, rope, base)?;
+                    rope_p(at(l.b), t * nh, nh)?;
                     g.rms_norm(kraw, hd, kn.ptr, kk, hd, hd, t * nkv, eps)?;
-                    g.rope_neox(kk, hd, t * nkv, nkv, c.n_rot, rope, base)?;
+                    rope_p(kk, t * nkv, nkv)?;
                     g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
                     g.attn_prefill_m_at(at(l.b), kc[self.cur].addr(), vc[self.cur].addr(), 0, at(l.d), step, t, nh, nkv, hd,
                         1.0 / (hd as f32).sqrt(), 0, 0, 0, win, self.pos)?;

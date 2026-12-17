@@ -610,6 +610,10 @@ pub trait Backend: Send {
     fn lfm3_sc_conv(&self, _x: u64, _state: u64, _w: u64, _y: u64, _ch: usize, _kw: usize, _t: usize, _bstride: usize, _snap: u64, _nsnap: usize) -> anyhow::Result<()> { anyhow::bail!("{}: LFM3 shortconv not implemented", self.name()) }
     /// LFM3 per-head sigmoid output gate over `rows` rows: `x[t, h, :] *= sigmoid(gate[t, h])`.
     fn lfm3_gate_rows(&self, _x: u64, _gate: u64, _rows: usize, _nh: usize, _hd: usize) -> anyhow::Result<()> { anyhow::bail!("{}: LFM3 attention gate not implemented", self.name()) }
+    /// Partial NEOX RoPE in place: `rows` rows of `stride` floats (`per` a token); only the first
+    /// `pairs` of the `n_rot / 2` rotate-half pairs turn, by `pos * base^(-2i / n_rot)`
+    /// (`step` holds (pos, seq) pairs). LFM3 full-attention layers (32 of 64).
+    fn rope_partial(&self, _x: u64, _stride: usize, _rows: usize, _per: usize, _n_rot: usize, _pairs: usize, _step: u64, _base: f32) -> anyhow::Result<()> { anyhow::bail!("{}: partial RoPE not implemented", self.name()) }
     /// Ling KDA recurrent step of `t` rows at once (see `kda_step`); `snap` gets the state after each of the first
     /// `nsnap` rows.
     fn ling_kda_step_rows(&self, _y: u64, _s: u64, _beta: u64, _g: u64, _dt_bias: u64, _a: u64, _o: u64, _nh: usize, _dk: usize, _lb: f32, _scale: f32, _snap: u64, _t: usize, _ch3: usize, _di: usize, _nv: usize, _nsnap: usize) -> anyhow::Result<()> { anyhow::bail!("{}: KDA step not implemented", self.name()) }
