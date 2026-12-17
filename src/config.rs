@@ -610,7 +610,7 @@ impl ModelConfig {
             q_gate: a.q_gate,
             k_interleave: a.k_interleave,
             aliases: a.aliases,
-            arch,
+            arch: arch.clone(),
             eagle3: None,
             dflash: None,
         };
@@ -622,6 +622,7 @@ impl ModelConfig {
             anyhow::ensure!((2..=8).contains(&c.sc_kernel), "lfm3: shortconv.l_cache {} (2..=8 supported)", c.sc_kernel);
             anyhow::ensure!(c.n_rot == c.head_dim && c.head_dim == 128, "lfm3: full rotary at head_dim 128 required");
             anyhow::ensure!((0..c.n_layer).all(|il| !c.swa[il] || c.layers[il] == LayerKind::Attn), "lfm3: sliding-window layers must be attention");
+            anyhow::ensure!(!c.swa.contains(&true) || c.rope_base_swa > 0.0, "lfm3: rope.freq_base_swa missing for the sliding-window layers");
             anyhow::ensure!(c.n_expert == 0, "lfm3: dense FFN required");
         }
         Ok(c)
