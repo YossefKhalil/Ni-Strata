@@ -994,7 +994,7 @@ impl Template {
         if let Template::Ds = self { return ds_calls(text); }
         if let Template::Flint = self { return flint_calls(text); }
         if matches!(self, Template::Json { .. }) { return parse_json_calls(text, false); }
-        let Some(start) = text.find(TAG) else { return legacy_calls(text, tools, false).or_else(|| fenced_calls(text, tools)); };
+        let Some(start) = text.find(TAG) else { return legacy_calls(text, tools, false).or_else(|| toolcolon_calls(text, tools)).or_else(|| fenced_calls(text, tools)); };
         let mut rest = &text[start..];
         let mut calls = Vec::new();
         loop {
@@ -1014,7 +1014,7 @@ impl Template {
         if matches!(self, Template::Json { .. }) { return parse_json_calls(text, true); }
         match text.rfind("</tool_call>") {
             Some(end) => self.parse_calls(&text[..end + "</tool_call>".len()], tools),
-            None => legacy_calls(text, tools, true).or_else(|| fenced_calls(text, tools)),
+            None => legacy_calls(text, tools, true).or_else(|| toolcolon_calls(text, tools)).or_else(|| fenced_calls(text, tools)),
         }
     }
     /// The calls of a reply that is still being written, as (name, arguments) for a stream: the arguments of each are
@@ -1027,7 +1027,7 @@ impl Template {
         let mut out = Vec::new();
         if matches!(self, Template::Ds | Template::Flint) { return out; }
         if matches!(self, Template::Json { .. }) { return parse_json_calls(text, true).map_or(out, |(_, c)| c); }
-        let Some(start) = text.find(TAG) else { return legacy_calls(text, tools, true).or_else(|| fenced_calls(text, tools)).map_or(out, |(_, c)| c); };
+        let Some(start) = text.find(TAG) else { return legacy_calls(text, tools, true).or_else(|| toolcolon_calls(text, tools)).or_else(|| fenced_calls(text, tools)).map_or(out, |(_, c)| c); };
         let mut rest = &text[start..];
         while let Some(r) = rest.trim_start().strip_prefix(TAG) {
             let Some((inner, after)) = r.split_once("</tool_call>") else {
@@ -1515,6 +1515,41 @@ fn fenced_calls(text: &str, tools: &[Json]) -> Option<(String, Vec<(String, Stri
     Some((pre.trim_end().to_string(), calls))
 }
 
+/// `<tool:name>{json}</tool:name>` calls: the name may be the tool's own name or a unique suffix
+/// of it (`search` for `web_search`); the body is the arguments object (or wraps it once).
+fn toolcolon_calls(text: &str, tools: &[Json]) -> Option<(String, Vec<(String, String)>)> {
+    let start = text.find("<tool:")?;
+    let mut rest = &text[start..];
+    let mut calls = Vec::new();
+    while let Some(r0) = rest.trim_start().strip_prefix("<tool:") {
+        let (raw_name, r) = r0.split_once('>')?;
+        let raw_name = raw_name.trim();
+        let close = format!("</tool:{raw_name}>");
+        let (body, x) = r.split_once(&close)?;
+        let v: Json = serde_json::from_str(body.trim()).ok()?;
+        let name = resolve_tool_name(raw_name, tools)?;
+        let args = match v.get("arguments") {
+            Json::Null => v.clone(),
+            Json::Str(s) => serde_json::from_str::<Json>(s).ok()?,
+            other => other.clone(),
+        };
+        if !matches!(args, Json::Obj(_)) { return None; }
+        calls.push((name, args.dump()));
+        rest = x;
+    }
+    if calls.is_empty() { return None; }
+    Some((text[..start].trim_end().to_string(), calls))
+}
+
+fn resolve_tool_name(raw: &str, tools: &[Json]) -> Option<String> {
+    let names: Vec<&str> = tools.iter().map(|t| t.get("function")).filter_map(|f| f.get("name").as_str()).collect();
+    if names.iter().any(|n| *n == raw) { return Some(raw.to_string()); }
+    let hit: Vec<&str> = names.iter().copied().filter(|n| n.ends_with(&format!("_{raw}")) || n.ends_with(&format!(":{raw}"))).collect();
+    if hit.len() == 1 { return Some(hit[0].to_string()); }
+    if tools.is_empty() { return Some(raw.to_string()); }
+    None
+}
+
 /// `name(k=v, ...)` of a sole ```python block: kwargs by name, bare values by schema order.
 fn py_call(body: &str, tools: &[Json]) -> Option<(String, String)> {
     let inner = body.trim().strip_prefix("print(")?.strip_suffix(')')?;
@@ -1834,6 +1869,14 @@ mod think_tests {
         assert_eq!(kept[0].0, "list_files");
         // Trailing prose after a legacy call is not a call.
         assert!(Template::Xml.parse_calls("<tool>list_files</tool>\n<path>.</path>\ndone talking", &tools).is_none());
+        // `<tool:name>{json}</tool:name>`: exact name, and a unique suffix resolved to the tool.
+        let tools2: Vec<Json> = serde_json::from_str(r#"[{"type":"function","function":{"name":"web_search","parameters":{"properties":
+            {"query":{"type":"string"}}}}}]"#).unwrap();
+        let (content, done) = Template::Xml.parse_calls("Searching.\n<tool:search>{\"query\": \"qwen\"}</tool:search>", &tools2).unwrap();
+        assert_eq!(content, "Searching.");
+        assert_eq!(done[0].0, "web_search");
+        let args: Json = serde_json::from_str(&done[0].1).unwrap();
+        assert_eq!(args.get("query").as_str(), Some("qwen"));
     }
     /// Sole fenced blocks naming a tool (```json {name,arguments}```, optionally "command"-wrapped,
     /// or ```python print(name(k=v)) ```) parse as calls; the same block inside prose does not.
