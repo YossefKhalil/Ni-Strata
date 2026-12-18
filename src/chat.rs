@@ -1471,18 +1471,16 @@ fn legacy_calls(text: &str, tools: &[Json], finished: bool) -> Option<(String, V
 
 /// A reply that is only a fenced block naming a tool: ```json {"name":..,"arguments":{..}} ```
 /// (sometimes wrapped in "command") or ```python print(name(k=v)) ```. Some checkpoints answer
-/// tool requests in these shapes instead of the `<tool_call>` format the template asks for. Only a
-/// sole fenced block counts, so discussing code in prose never turns into a call.
+/// tool requests in these shapes instead of the `<tool_call>` format the template asks for. Prose
+/// before the block stays visible content; the block must name a defined tool.
 fn fenced_calls(text: &str, tools: &[Json]) -> Option<(String, Vec<(String, String)>)> {
     // The fence may follow the think block the prompt opened: only whitespace or a whole
     // `<think>...</think>` may precede it, so prose before a code block never becomes a call.
     let pos = ["```json", "```python"].iter().filter_map(|p| text.find(p)).min()?;
     let pre = &text[..pos];
-    let pre_t = pre.trim();
-    // The prompt may already have opened the think block, so the reply's prefix can be a lone
-    // `</think>`; accept any prefix made only of think markers and whitespace.
-    let bare = pre_t.replace("<think>", "").replace("</think>", "");
-    if !bare.trim().is_empty() { return None; }
+    // Any text before the fence (thinking or prose like "I will search now:") stays as the
+    // reply's visible content, as with `<tool_call>` calls; the known-tool check below keeps
+    // ordinary code discussion from becoming a call.
     let t = text[pos..].trim();
     let (python, body) = if let Some(b) = t.strip_prefix("```json") { (false, b) }
         else if let Some(b) = t.strip_prefix("```python") { (true, b) }
@@ -1492,7 +1490,7 @@ fn fenced_calls(text: &str, tools: &[Json]) -> Option<(String, Vec<(String, Stri
     if python {
         let (name, args) = py_call(body, tools)?;
         if !known(&name) { return None; }
-        return Some((pre.to_string(), vec![(name, args)]));
+        return Some((pre.trim_end().to_string(), vec![(name, args)]));
     }
     let v: Json = serde_json::from_str(body).ok()?;
     let v: Json = serde_json::from_str(body).ok()?;
@@ -1514,7 +1512,7 @@ fn fenced_calls(text: &str, tools: &[Json]) -> Option<(String, Vec<(String, Stri
         calls.push((name.to_string(), args.dump()));
     }
     if calls.is_empty() { return None; }
-    Some((pre.to_string(), calls))
+    Some((pre.trim_end().to_string(), calls))
 }
 
 /// `name(k=v, ...)` of a sole ```python block: kwargs by name, bare values by schema order.
@@ -1855,7 +1853,9 @@ mod think_tests {
         check("```json\n{\"command\": {\"name\": \"list_files\", \"arguments\": {\"path\": \"/tmp\"}}}\n```", "/tmp");
         check("```python\nprint(list_files(path=\".\"))\n```", ".");
         check("```python\nprint(list_files(\".\"))\n```", ".");
-        assert!(Template::Xml.parse_calls("Example:\n```json\n{\"name\": \"list_files\", \"arguments\": {\"path\": \".\"}}\n```", &tools).is_none());
+        let (content, done) = Template::Xml.parse_calls("Example:\n```json\n{\"name\": \"list_files\", \"arguments\": {\"path\": \".\"}}\n```", &tools).unwrap();
+        assert_eq!(content, "Example:");
+        assert_eq!(done.len(), 1);
         assert!(Template::Xml.parse_calls("```json\n{\"name\": \"other_tool\", \"arguments\": {}}\n```", &tools).is_none());
         check("```json\n{\"command\": \"list_files\", \"arguments\": {\"path\": \".\"}}\n```", ".");
         check("```json\n{\"tool\": \"list_files\", \"parameters\": {\"path\": \".\"}}\n```", ".");
