@@ -1497,8 +1497,9 @@ fn fenced_calls(text: &str, tools: &[Json]) -> Option<(String, Vec<(String, Stri
     let objs: Vec<&Json> = if let Json::Arr(a) = &v { a.iter().collect() } else { vec![&v] };
     let mut calls = Vec::new();
     for o in objs {
-        let src = if o.get("name").as_str().is_some() || o.get("tool").as_str().is_some() || o.get("command").as_str().is_some() { o } else { o.get("command") };
-        let Some(name) = src.get("name").as_str().or_else(|| src.get("tool").as_str()).or_else(|| src.get("command").as_str()) else { return None; };
+        let mut src = if o.get("name").as_str().is_some() || o.get("tool").as_str().is_some() || o.get("command").as_str().is_some() { o } else { o.get("command") };
+        if src.get("name").as_str().is_none() && src.get("tool").as_str().is_none() && src.get("command").as_str().is_none() && matches!(src.get("output"), Json::Obj(_)) { src = src.get("output"); }
+        let Some(name) = src.get("name").as_str().or_else(|| src.get("tool").as_str()).or_else(|| src.get("command").as_str()).or_else(|| src.get("function").as_str()) else { return None; };
         if !known(name) { return None; }
         let mut raw = src.get("arguments");
         if matches!(raw, Json::Null) { raw = src.get("parameters"); }
@@ -1902,6 +1903,7 @@ mod think_tests {
         assert!(Template::Xml.parse_calls("```json\n{\"name\": \"other_tool\", \"arguments\": {}}\n```", &tools).is_none());
         check("```json\n{\"command\": \"list_files\", \"arguments\": {\"path\": \".\"}}\n```", ".");
         check("```json\n{\"tool\": \"list_files\", \"parameters\": {\"path\": \".\"}}\n```", ".");
+        check("```json\n{\"output\": {\"function\": \"list_files\", \"parameters\": {\"path\": \".\"}}}\n```", ".");
         check("```json\n[{\"name\": \"list_files\", \"arguments\": {\"path\": \".\"}}]\n```", ".");
         // A fence after the think block the prompt opened still counts; the block stays content.
         let (content, done) = Template::Xml.parse_calls("\n</think>\n\n```json\n{\"name\": \"list_files\", \"arguments\": {\"path\": \".\"}}\n```", &tools).unwrap();
