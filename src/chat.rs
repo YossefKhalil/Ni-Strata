@@ -1474,7 +1474,13 @@ fn legacy_calls(text: &str, tools: &[Json], finished: bool) -> Option<(String, V
 /// tool requests in these shapes instead of the `<tool_call>` format the template asks for. Only a
 /// sole fenced block counts, so discussing code in prose never turns into a call.
 fn fenced_calls(text: &str, tools: &[Json]) -> Option<(String, Vec<(String, String)>)> {
-    let t = text.trim();
+    // The fence may follow the think block the prompt opened: only whitespace or a whole
+    // `<think>...</think>` may precede it, so prose before a code block never becomes a call.
+    let pos = ["```json", "```python"].iter().filter_map(|p| text.find(p)).min()?;
+    let pre = &text[..pos];
+    let pre_t = pre.trim();
+    if !(pre_t.is_empty() || (pre_t.starts_with("<think>") && pre_t.ends_with("</think>"))) { return None; }
+    let t = text[pos..].trim();
     let (python, body) = if let Some(b) = t.strip_prefix("```json") { (false, b) }
         else if let Some(b) = t.strip_prefix("```python") { (true, b) }
         else { return None; };
@@ -1483,19 +1489,24 @@ fn fenced_calls(text: &str, tools: &[Json]) -> Option<(String, Vec<(String, Stri
     if python {
         let (name, args) = py_call(body, tools)?;
         if !known(&name) { return None; }
-        return Some((String::new(), vec![(name, args)]));
+        return Some((pre.to_string(), vec![(name, args)]));
     }
     let v: Json = serde_json::from_str(body).ok()?;
-    let inner = if v.get("name").as_str().is_some() { &v } else { v.get("command") };
-    let name = inner.get("name").as_str()?;
+    let (name, raw) = match v.get("name").as_str() {
+        Some(n) => (n, v.get("arguments")),
+        None => match v.get("command").as_str() {
+            Some(n) => (n, v.get("arguments")),
+            None => (v.get("command").get("name").as_str()?, v.get("command").get("arguments")),
+        },
+    };
     if !known(name) { return None; }
-    let args = match inner.get("arguments") {
+    let args = match raw {
         Json::Null => Json::Obj(vec![]),
         Json::Str(s) => serde_json::from_str::<Json>(s).ok()?,
         other => other.clone(),
     };
     if !matches!(args, Json::Obj(_)) { return None; }
-    Some((String::new(), vec![(name.to_string(), args.dump())]))
+    Some((pre.to_string(), vec![(name.to_string(), args.dump())]))
 }
 
 /// `name(k=v, ...)` of a sole ```python block: kwargs by name, bare values by schema order.
@@ -1838,6 +1849,11 @@ mod think_tests {
         check("```python\nprint(list_files(\".\"))\n```", ".");
         assert!(Template::Xml.parse_calls("Example:\n```json\n{\"name\": \"list_files\", \"arguments\": {\"path\": \".\"}}\n```", &tools).is_none());
         assert!(Template::Xml.parse_calls("```json\n{\"name\": \"other_tool\", \"arguments\": {}}\n```", &tools).is_none());
+        check("```json\n{\"command\": \"list_files\", \"arguments\": {\"path\": \".\"}}\n```", ".");
+        // A fence after the think block the prompt opened still counts; the block stays content.
+        let (content, done) = Template::Xml.parse_calls("\n</think>\n\n```json\n{\"name\": \"list_files\", \"arguments\": {\"path\": \".\"}}\n```", &tools).unwrap();
+        assert!(content.contains("</think>"));
+        assert_eq!(done.len(), 1);
     }
     /// Issue 247: an empty string parameter has no value newline before its closing tag.
     #[test]
