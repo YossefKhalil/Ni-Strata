@@ -4577,7 +4577,10 @@ extern "C" __global__ void dflash2_conv(const float* x, const float* dyn, const 
 // row dot products reduce over L lanes. The warp scans the T tokens in order.
 // Token t: y + t * ych = [q | k | v] after conv and l2 norm; beta, g at t * nv; output at o + t * nv * dv.
 // With dtb set, beta and g are raw and get ssm_gates' gates here (dtb, ga as its dt_bias, a).
-// The state after each of the first min(nsnap, T - 1) tokens also goes to snap (S's layout, one state each).
+// The state after tokens 1 + j * snap_stride (j = 0..min(nsnap, T - 1)) also goes to snap slot j (nsnap is the
+// most tokens a rollback can keep, so the caller allocates ceil(nsnap / snap_stride) slots). Striding cuts the
+// DeltaNet rollback buffers fourfold; rollback restores the nearest checkpoint and replays at most
+// snap_stride - 1 DeltaNet steps from the saved verify inputs.
 // tab: grid.z rows of one token, row r as token r of y, beta, g and o, with its state at tab[2r + 1].
 // The block's k, q, v, beta and g go through shared memory C tokens at a time, and k and q are read from there in
 // the sums, which keeps the registers low enough (48, was 119) for 5 blocks an SM: on a 28-SM card all 128 blocks of a 32-head layer run at
@@ -4593,7 +4596,7 @@ extern "C" __global__ void dflash2_conv(const float* x, const float* dyn, const 
 #define DELTANET_KQ_FLOATS 4096
 #endif
 extern "C" __global__ void DELTANET_LB deltanet_seq(const float* y, float* S, const float* beta, const float* g, float* o,
-                                        int nk, int nv, int ilv, int dk, int dv, float scale, int T, int ych, float* snap, int nsnap,
+                                        int nk, int nv, int ilv, int dk, int dv, float scale, int T, int ych, float* snap, int nsnap, int snap_stride,
                                         const float* dtb, const float* ga, const u64* tab) {
     __shared__ __align__(16) float kq[DELTANET_KQ_FLOATS];  // [C][k dk | q dk]
     __shared__ float vs[512];                 // [C][rows of the block]
@@ -4665,8 +4668,8 @@ extern "C" __global__ void DELTANET_LB deltanet_seq(const float* y, float* S, co
                     r[4 * i] += d * kv.x; r[4 * i + 1] += d * kv.y; r[4 * i + 2] += d * kv.z; r[4 * i + 3] += d * kv.w;
                 }
             }
-            if (tok < min(nsnap, T - 1)) {
-                float4* sr = (float4*)(snap + (size_t)tok * nv * dv * dk + ((size_t)vh * dv + j) * dk);
+            if (snap && (tok % snap_stride) == 0 && tok < min(nsnap, T - 1)) {
+                float4* sr = (float4*)(snap + (size_t)(tok / snap_stride) * nv * dv * dk + ((size_t)vh * dv + j) * dk);
 #pragma unroll
                 for (int i = 0; i < 4; i++) sr[s + L * i] = make_float4(r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]);
             }
