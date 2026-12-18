@@ -6832,7 +6832,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let mut cached = 0;
             let mut k = 0;  // tokens decoded
             let mut hold = Hold::new(tools, req.stop);
-            if tpl == Template::MiniCpm5 { hold = hold.tagged(tpl.call_tag()); }
+            hold = hold.tagged(tpl.call_tag());
             let mut streamed = Vec::new();  // the tool-call arguments a stream has sent
             // A prompt that ends in an open think block makes the reply start with reasoning, up to `</think>`.
             let think_open = prompt.trim_end().ends_with("<think>");

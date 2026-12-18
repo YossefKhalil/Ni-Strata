@@ -983,7 +983,7 @@ impl Template {
     }
 
     /// The text that starts a tool call in a reply.
-    pub fn call_tag(&self) -> &'static str { match self { Template::Ds => DS_CALLS, Template::MiniCpm5 => MINICPM5_CALL, _ => TAG } }
+    pub fn call_tag(&self) -> &'static str { match self { Template::Ds => DS_CALLS, Template::MiniCpm5 => MINICPM5_CALL, _ => "<tool" } }
 
     /// Tool calls in a reply: the visible text and the name and arguments (JSON text) of each call.
     /// None when the reply has no call or a call is malformed; the reply then goes out as plain text.
@@ -994,7 +994,7 @@ impl Template {
         if let Template::Ds = self { return ds_calls(text); }
         if let Template::Flint = self { return flint_calls(text); }
         if matches!(self, Template::Json { .. }) { return parse_json_calls(text, false); }
-        let start = text.find(TAG)?;
+        let Some(start) = text.find(TAG) else { return legacy_calls(text, tools, false); };
         let mut rest = &text[start..];
         let mut calls = Vec::new();
         loop {
@@ -1012,8 +1012,10 @@ impl Template {
         if let Template::MiniCpm5 = self { return minicpm5_calls(text, tools, true); }
         if matches!(self, Template::Ds | Template::Flint) { return None; }
         if matches!(self, Template::Json { .. }) { return parse_json_calls(text, true); }
-        let end = text.rfind("</tool_call>")? + "</tool_call>".len();
-        self.parse_calls(&text[..end], tools)
+        match text.rfind("</tool_call>") {
+            Some(end) => self.parse_calls(&text[..end + "</tool_call>".len()], tools),
+            None => legacy_calls(text, tools, true),
+        }
     }
     /// The calls of a reply that is still being written, as (name, arguments) for a stream: the arguments of each are
     /// a prefix of what `parse_calls` gives for the finished reply. A finished call is whole; in the call still open
@@ -1025,7 +1027,7 @@ impl Template {
         let mut out = Vec::new();
         if matches!(self, Template::Ds | Template::Flint) { return out; }
         if matches!(self, Template::Json { .. }) { return parse_json_calls(text, true).map_or(out, |(_, c)| c); }
-        let Some(start) = text.find(TAG) else { return out };
+        let Some(start) = text.find(TAG) else { return legacy_calls(text, tools, true).map_or(out, |(_, c)| c); };
         let mut rest = &text[start..];
         while let Some(r) = rest.trim_start().strip_prefix(TAG) {
             let Some((inner, after)) = r.split_once("</tool_call>") else {
@@ -1402,6 +1404,71 @@ fn xml_partial(r: &str, tools: &[Json]) -> Option<(String, String)> {
     Some((name.to_string(), s))
 }
 
+/// Legacy `<tool>name</tool><param>value</param>...` calls some checkpoints emit despite the
+/// `<tool_call><function=..>` format the template asks for. `finished`: a trailing call whose last
+/// parameter never closed keeps the parameters that did close instead of failing the whole reply.
+fn legacy_calls(text: &str, tools: &[Json], finished: bool) -> Option<(String, Vec<(String, String)>)> {
+    let start = text.find("<tool>")?;
+    let mut rest = &text[start..];
+    let mut calls = Vec::new();
+    while let Some(r0) = rest.trim_start().strip_prefix("<tool>") {
+        let (name, mut r) = r0.split_once("</tool>")?;
+        let name = name.trim();
+        if name.is_empty() { return None; }
+        let props = tools.iter().map(|t| t.get("function")).find(|f| f.get("name").as_str() == Some(name))
+            .map_or(&NULL, |f| f.get("parameters").get("properties"));
+        let mut args = Vec::new();
+        loop {
+            let t = r.trim_start();
+            if t.is_empty() || t.starts_with("<tool>") || t.starts_with("<|im_end|>") { r = t; break; }
+            let Some(gt) = t.find('>') else {
+                if finished {
+                    if args.is_empty() {
+                        if calls.is_empty() { return None; }
+                        return Some((text[..start].trim_end().to_string(), calls));
+                    }
+                    r = t; break;
+                }
+                return None;
+            };
+            let tag = &t[1..gt];
+            let ok_tag = tag.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            if !ok_tag {
+                if finished {
+                    if args.is_empty() {
+                        if calls.is_empty() { return None; }
+                        return Some((text[..start].trim_end().to_string(), calls));
+                    }
+                    r = t; break;
+                }
+                return None;
+            }
+            let close = format!("</{tag}>");
+            let Some((v, x)) = t[gt + 1..].split_once(&close) else {
+                if finished {
+                    if args.is_empty() {
+                        if calls.is_empty() { return None; }
+                        return Some((text[..start].trim_end().to_string(), calls));
+                    }
+                    r = t; break;
+                }
+                return None;
+            };
+            args.push((tag.to_string(), xml_value(v, props.get(tag))));
+            r = x;
+        }
+        calls.push((name.to_string(), Json::Obj(args).dump()));
+        rest = r;
+        if !finished {
+            let t = rest.trim_start();
+            if !t.is_empty() && !t.starts_with("<tool>") && !t.starts_with("<|im_end|>") { return None; }
+        }
+    }
+    if calls.is_empty() { return None; }
+    Some((text[..start].trim_end().to_string(), calls))
+}
+
 /// Streams reply text but holds back everything from a `<tool_call>` tag on (unless `no_tag`), so a call is never
 /// sent as content, and ends the reply before the first of the `stops` strings.
 #[derive(Default)]
@@ -1593,6 +1660,31 @@ mod think_tests {
         let zero = "<tool_call>\n<function=todo>\n</function>\n</tool_call>";
         assert_eq!(Template::Xml.partial_calls("<tool_call>\n<function=todo>\n</function>", &tools), vec![("todo".into(), "{".into())]);
         assert_eq!(Template::Xml.parse_calls(zero, &tools).unwrap().1, vec![("todo".into(), "{}".into())]);
+    }
+    /// Legacy `<tool>name</tool><param>value</param>` replies (some checkpoints ignore the
+    /// `<tool_call><function=..>` format the template asks for) parse as calls, finished or not,
+    /// and an unfinished trailing parameter drops instead of failing the whole reply.
+    #[test]
+    fn legacy_tool_calls_parse() {
+        let tools: Vec<Json> = serde_json::from_str(r#"[{"type":"function","function":{"name":"list_files","parameters":{"properties":
+            {"path":{"type":"string"}}}}}]"#).unwrap();
+        let (content, done) = Template::Xml.parse_calls("Checking.\n<tool>list_files</tool>\n<path>.</path>", &tools).unwrap();
+        assert_eq!(content, "Checking.");
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].0, "list_files");
+        let args: Json = serde_json::from_str(&done[0].1).unwrap();
+        assert_eq!(args.get("path").as_str(), Some("."));
+        // Streaming sees the call only once it is complete.
+        assert!(Template::Xml.partial_calls("<tool>list_files</tool>\n<path>.", &tools).is_empty());
+        assert_eq!(Template::Xml.partial_calls("<tool>list_files</tool>\n<path>.</path>", &tools), done);
+        // Finished: an incomplete trailing parameter keeps the completed call before it.
+        let two = "<tool>list_files</tool>\n<path>.</path>\n<tool>list_files</tool>\n<path>\n/ho";
+        assert!(Template::Xml.parse_calls(two, &tools).is_none());
+        let (_, kept) = Template::Xml.finished_calls(two, &tools).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].0, "list_files");
+        // Trailing prose after a legacy call is not a call.
+        assert!(Template::Xml.parse_calls("<tool>list_files</tool>\n<path>.</path>\ndone talking", &tools).is_none());
     }
     /// Issue 247: an empty string parameter has no value newline before its closing tag.
     #[test]
