@@ -1495,21 +1495,26 @@ fn fenced_calls(text: &str, tools: &[Json]) -> Option<(String, Vec<(String, Stri
         return Some((pre.to_string(), vec![(name, args)]));
     }
     let v: Json = serde_json::from_str(body).ok()?;
-    let (name, raw) = match v.get("name").as_str() {
-        Some(n) => (n, v.get("arguments")),
-        None => match v.get("command").as_str() {
-            Some(n) => (n, v.get("arguments")),
-            None => (v.get("command").get("name").as_str()?, v.get("command").get("arguments")),
-        },
-    };
-    if !known(name) { return None; }
-    let args = match raw {
-        Json::Null => Json::Obj(vec![]),
-        Json::Str(s) => serde_json::from_str::<Json>(s).ok()?,
-        other => other.clone(),
-    };
-    if !matches!(args, Json::Obj(_)) { return None; }
-    Some((pre.to_string(), vec![(name.to_string(), args.dump())]))
+    let v: Json = serde_json::from_str(body).ok()?;
+    let objs: Vec<&Json> = if let Json::Arr(a) = &v { a.iter().collect() } else { vec![&v] };
+    let mut calls = Vec::new();
+    for o in objs {
+        let src = if o.get("name").as_str().is_some() || o.get("tool").as_str().is_some() || o.get("command").as_str().is_some() { o } else { o.get("command") };
+        let Some(name) = src.get("name").as_str().or_else(|| src.get("tool").as_str()).or_else(|| src.get("command").as_str()) else { return None; };
+        if !known(name) { return None; }
+        let mut raw = src.get("arguments");
+        if matches!(raw, Json::Null) { raw = src.get("parameters"); }
+        if matches!(raw, Json::Null) { raw = src.get("args"); }
+        let args = match raw {
+            Json::Null => Json::Obj(vec![]),
+            Json::Str(s) => serde_json::from_str::<Json>(s).ok()?,
+            other => other.clone(),
+        };
+        if !matches!(args, Json::Obj(_)) { return None; }
+        calls.push((name.to_string(), args.dump()));
+    }
+    if calls.is_empty() { return None; }
+    Some((pre.to_string(), calls))
 }
 
 /// `name(k=v, ...)` of a sole ```python block: kwargs by name, bare values by schema order.
@@ -1853,6 +1858,8 @@ mod think_tests {
         assert!(Template::Xml.parse_calls("Example:\n```json\n{\"name\": \"list_files\", \"arguments\": {\"path\": \".\"}}\n```", &tools).is_none());
         assert!(Template::Xml.parse_calls("```json\n{\"name\": \"other_tool\", \"arguments\": {}}\n```", &tools).is_none());
         check("```json\n{\"command\": \"list_files\", \"arguments\": {\"path\": \".\"}}\n```", ".");
+        check("```json\n{\"tool\": \"list_files\", \"parameters\": {\"path\": \".\"}}\n```", ".");
+        check("```json\n[{\"name\": \"list_files\", \"arguments\": {\"path\": \".\"}}]\n```", ".");
         // A fence after the think block the prompt opened still counts; the block stays content.
         let (content, done) = Template::Xml.parse_calls("\n</think>\n\n```json\n{\"name\": \"list_files\", \"arguments\": {\"path\": \".\"}}\n```", &tools).unwrap();
         assert!(content.contains("</think>"));
