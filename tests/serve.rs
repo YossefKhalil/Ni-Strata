@@ -164,10 +164,20 @@ fn json_keeps_key_order_and_scales() {
 #[test]
 fn detects_template_family() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/chat/");
-    let t = |f: &str| Template::detect(Some(&std::fs::read_to_string(format!("{dir}{f}.jinja")).unwrap()));
+    let read = |f: &str| std::fs::read_to_string(format!("{dir}{f}.jinja")).unwrap();
+    let t = |f: &str| Template::detect(Some(&read(f)));
     assert_eq!(t("qwen36"), Template::Xml);
     assert_eq!(t("qwen3-4b-2507"), Template::Json { reasoning: true, hybrid: false });
     assert_eq!(t("qwen3next"), Template::Json { reasoning: false, hybrid: false });
+    // Qwen3.6's template contains `<tool_response>` and `<|vision_start|>`, which are
+    // not unique to LFM3; architecture must decide when the source is ambiguous.
+    let qwen = read("qwen36");
+    assert_eq!(Template::detect_for(Some("qwen35moe"), Some(qwen.as_str())), Template::Xml);
+    assert_eq!(Template::detect_for(None, Some(qwen.as_str())), Template::Xml);
+    assert_eq!(Template::detect_for(Some("lfm3"), Some(qwen.as_str())), Template::Lfm3);
+    let lfm3 = "<tools>tool_to_json</tools>{{ '<tool_response>' }}<|vision_start|>template.lfm3";
+    assert_eq!(Template::detect(Some(lfm3)), Template::Lfm3);
+    assert_eq!(Template::detect_for(Some("lfm3"), Some(lfm3)), Template::Lfm3);
 }
 
 #[test]
