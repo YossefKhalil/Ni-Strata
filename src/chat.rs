@@ -1479,7 +1479,10 @@ fn fenced_calls(text: &str, tools: &[Json]) -> Option<(String, Vec<(String, Stri
     let pos = ["```json", "```python"].iter().filter_map(|p| text.find(p)).min()?;
     let pre = &text[..pos];
     let pre_t = pre.trim();
-    if !(pre_t.is_empty() || (pre_t.starts_with("<think>") && pre_t.ends_with("</think>"))) { return None; }
+    // The prompt may already have opened the think block, so the reply's prefix can be a lone
+    // `</think>`; accept any prefix made only of think markers and whitespace.
+    let bare = pre_t.replace("<think>", "").replace("</think>", "");
+    if !bare.trim().is_empty() { return None; }
     let t = text[pos..].trim();
     let (python, body) = if let Some(b) = t.strip_prefix("```json") { (false, b) }
         else if let Some(b) = t.strip_prefix("```python") { (true, b) }
@@ -1853,6 +1856,9 @@ mod think_tests {
         // A fence after the think block the prompt opened still counts; the block stays content.
         let (content, done) = Template::Xml.parse_calls("\n</think>\n\n```json\n{\"name\": \"list_files\", \"arguments\": {\"path\": \".\"}}\n```", &tools).unwrap();
         assert!(content.contains("</think>"));
+        assert_eq!(done.len(), 1);
+        let (content, done) = Template::Xml.parse_calls("<think>\nthinking\n</think>\n\n```python\nprint(list_files(\".\"))\n```", &tools).unwrap();
+        assert!(content.contains("thinking"));
         assert_eq!(done.len(), 1);
     }
     /// Issue 247: an empty string parameter has no value newline before its closing tag.
