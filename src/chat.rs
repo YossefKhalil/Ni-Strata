@@ -994,7 +994,7 @@ impl Template {
         if let Template::Ds = self { return ds_calls(text); }
         if let Template::Flint = self { return flint_calls(text); }
         if matches!(self, Template::Json { .. }) { return parse_json_calls(text, false); }
-        let Some(start) = text.find(TAG) else { return legacy_calls(text, tools, false); };
+        let Some(start) = text.find(TAG) else { return legacy_calls(text, tools, false).or_else(|| fenced_calls(text, tools)); };
         let mut rest = &text[start..];
         let mut calls = Vec::new();
         loop {
@@ -1014,7 +1014,7 @@ impl Template {
         if matches!(self, Template::Json { .. }) { return parse_json_calls(text, true); }
         match text.rfind("</tool_call>") {
             Some(end) => self.parse_calls(&text[..end + "</tool_call>".len()], tools),
-            None => legacy_calls(text, tools, true),
+            None => legacy_calls(text, tools, true).or_else(|| fenced_calls(text, tools)),
         }
     }
     /// The calls of a reply that is still being written, as (name, arguments) for a stream: the arguments of each are
@@ -1027,7 +1027,7 @@ impl Template {
         let mut out = Vec::new();
         if matches!(self, Template::Ds | Template::Flint) { return out; }
         if matches!(self, Template::Json { .. }) { return parse_json_calls(text, true).map_or(out, |(_, c)| c); }
-        let Some(start) = text.find(TAG) else { return legacy_calls(text, tools, true).map_or(out, |(_, c)| c); };
+        let Some(start) = text.find(TAG) else { return legacy_calls(text, tools, true).or_else(|| fenced_calls(text, tools)).map_or(out, |(_, c)| c); };
         let mut rest = &text[start..];
         while let Some(r) = rest.trim_start().strip_prefix(TAG) {
             let Some((inner, after)) = r.split_once("</tool_call>") else {
@@ -1469,6 +1469,138 @@ fn legacy_calls(text: &str, tools: &[Json], finished: bool) -> Option<(String, V
     Some((text[..start].trim_end().to_string(), calls))
 }
 
+/// A reply that is only a fenced block naming a tool: ```json {"name":..,"arguments":{..}} ```
+/// (sometimes wrapped in "command") or ```python print(name(k=v)) ```. Some checkpoints answer
+/// tool requests in these shapes instead of the `<tool_call>` format the template asks for. Only a
+/// sole fenced block counts, so discussing code in prose never turns into a call.
+fn fenced_calls(text: &str, tools: &[Json]) -> Option<(String, Vec<(String, String)>)> {
+    let t = text.trim();
+    let (python, body) = if let Some(b) = t.strip_prefix("```json") { (false, b) }
+        else if let Some(b) = t.strip_prefix("```python") { (true, b) }
+        else { return None; };
+    let body = body.strip_suffix("```")?.trim();
+    let known = |name: &str| tools.is_empty() || tools.iter().map(|x| x.get("function")).any(|f| f.get("name").as_str() == Some(name));
+    if python {
+        let (name, args) = py_call(body, tools)?;
+        if !known(&name) { return None; }
+        return Some((String::new(), vec![(name, args)]));
+    }
+    let v: Json = serde_json::from_str(body).ok()?;
+    let inner = if v.get("name").as_str().is_some() { &v } else { v.get("command") };
+    let name = inner.get("name").as_str()?;
+    if !known(name) { return None; }
+    let args = match inner.get("arguments") {
+        Json::Null => Json::Obj(vec![]),
+        Json::Str(s) => serde_json::from_str::<Json>(s).ok()?,
+        other => other.clone(),
+    };
+    if !matches!(args, Json::Obj(_)) { return None; }
+    Some((String::new(), vec![(name.to_string(), args.dump())]))
+}
+
+/// `name(k=v, ...)` of a sole ```python block: kwargs by name, bare values by schema order.
+fn py_call(body: &str, tools: &[Json]) -> Option<(String, String)> {
+    let inner = body.trim().strip_prefix("print(")?.strip_suffix(')')?;
+    let open = inner.find('(')?;
+    let name = inner[..open].trim();
+    if name.is_empty() || !inner.trim_end().ends_with(')') || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) { return None; }
+    let args_str = &inner[open + 1..inner.len() - 1];
+    let props = tools.iter().map(|t| t.get("function")).find(|f| f.get("name").as_str() == Some(name))
+        .map_or(&NULL, |f| f.get("parameters").get("properties"));
+    let prop_keys: Vec<String> = if let Json::Obj(o) = props { o.iter().map(|(k, _)| k.clone()).collect() } else { Vec::new() };
+    let mut args = Vec::new();
+    let mut pos = 0usize;
+    for part in split_top(args_str) {
+        let part = part.trim();
+        if part.is_empty() { continue; }
+        match top_level_eq(part) {
+            Some(eq) => {
+                let k = part[..eq].trim();
+                if k.is_empty() || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') { return None; }
+                args.push((k.to_string(), py_literal(part[eq + 1..].trim())));
+            }
+            None => {
+                let k = prop_keys.get(pos)?;
+                args.push((k.clone(), py_literal(part)));
+                pos += 1;
+            }
+        }
+    }
+    Some((name.to_string(), Json::Obj(args).dump()))
+}
+
+/// Splits on commas outside quotes and brackets.
+fn split_top(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut depth, mut quote): (i32, Option<char>) = (0, None);
+    let mut start = 0;
+    let mut esc = false;
+    for (i, c) in s.char_indices() {
+        if let Some(q) = quote {
+            if esc { esc = false; } else if c == '\\' { esc = true; } else if c == q { quote = None; }
+            continue;
+        }
+        match c {
+            '\'' | '"' => quote = Some(c),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => { parts.push(&s[start..i]); start = i + 1; }
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+/// The index of the `=` of a keyword argument: depth 0, unquoted, not `==`.
+fn top_level_eq(s: &str) -> Option<usize> {
+    let (mut depth, mut quote): (i32, Option<char>) = (0, None);
+    let mut esc = false;
+    for (i, c) in s.char_indices() {
+        if let Some(q) = quote {
+            if esc { esc = false; } else if c == '\\' { esc = true; } else if c == q { quote = None; }
+            continue;
+        }
+        match c {
+            '\'' | '"' => quote = Some(c),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            '=' if depth == 0 && !s[i..].starts_with("==") => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn py_literal(s: &str) -> Json {
+    let s = s.trim();
+    match s {
+        "True" => return Json::Bool(true),
+        "False" => return Json::Bool(false),
+        "None" => return Json::Null,
+        _ => {}
+    }
+    let quoted = s.len() >= 2 && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')));
+    if quoted {
+        let body = &s[1..s.len() - 1];
+        let mut out = String::new();
+        let mut chars = body.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('r') => out.push('\r'),
+                    Some(other) => out.push(other),
+                    None => out.push('\\'),
+                }
+            } else { out.push(c); }
+        }
+        return Json::Str(out);
+    }
+    serde_json::from_str::<Json>(s).unwrap_or_else(|_| Json::Str(s.into()))
+}
+
 /// Streams reply text but holds back everything from a `<tool_call>` tag on (unless `no_tag`), so a call is never
 /// sent as content, and ends the reply before the first of the `stops` strings.
 #[derive(Default)]
@@ -1685,6 +1817,27 @@ mod think_tests {
         assert_eq!(kept[0].0, "list_files");
         // Trailing prose after a legacy call is not a call.
         assert!(Template::Xml.parse_calls("<tool>list_files</tool>\n<path>.</path>\ndone talking", &tools).is_none());
+    }
+    /// Sole fenced blocks naming a tool (```json {name,arguments}```, optionally "command"-wrapped,
+    /// or ```python print(name(k=v)) ```) parse as calls; the same block inside prose does not.
+    #[test]
+    fn fenced_tool_calls_parse() {
+        let tools: Vec<Json> = serde_json::from_str(r#"[{"type":"function","function":{"name":"list_files","parameters":{"properties":
+            {"path":{"type":"string"}}}}}]"#).unwrap();
+        let check = |text: &str, path: &str| {
+            let (content, done) = Template::Xml.parse_calls(text, &tools).unwrap();
+            assert_eq!(content, "");
+            assert_eq!(done.len(), 1);
+            assert_eq!(done[0].0, "list_files");
+            let args: Json = serde_json::from_str(&done[0].1).unwrap();
+            assert_eq!(args.get("path").as_str(), Some(path));
+        };
+        check("```json\n{\"name\": \"list_files\", \"arguments\": {\"path\": \".\"}}\n```", ".");
+        check("```json\n{\"command\": {\"name\": \"list_files\", \"arguments\": {\"path\": \"/tmp\"}}}\n```", "/tmp");
+        check("```python\nprint(list_files(path=\".\"))\n```", ".");
+        check("```python\nprint(list_files(\".\"))\n```", ".");
+        assert!(Template::Xml.parse_calls("Example:\n```json\n{\"name\": \"list_files\", \"arguments\": {\"path\": \".\"}}\n```", &tools).is_none());
+        assert!(Template::Xml.parse_calls("```json\n{\"name\": \"other_tool\", \"arguments\": {}}\n```", &tools).is_none());
     }
     /// Issue 247: an empty string parameter has no value newline before its closing tag.
     #[test]
